@@ -25,7 +25,7 @@ const initialView={cursor:start,selection:selection(start,start),scrollTop:0};
 
 function harness(handlerCode=code){
  let cursor={...eof},selected=selection(eof,eof),scrollTop=575;
- const events=[],state={initialSynced:false},callbacks=new Map(),lastStatus={persistedHash:'test-only'};
+ const events=[],state={initialSynced:false},callbacks=new Map(),lastStatus={persistedHash:'test-only'},notices={cleared:0};
  const view=()=>({cursor:{...cursor},selection:{...selected},scrollTop});
  const observe=type=>events.push({type,initialSynced:state.initialSynced,view:view()});
  const provider={on(event,callback){assert.equal(event,'sync');assert.ok(!callbacks.has(event),'one sync callback');callbacks.set(event,callback);}};
@@ -36,9 +36,9 @@ function harness(handlerCode=code){
  };
  const store={set(patch){Object.assign(state,patch);events.push({type:'store',patch:{...patch}});}};
  const sessionRecovery={reset(){events.push({type:'reset'});}};
- const control=new Function('provider','editor','store','sessionRecovery','readOnly','analyze','position','renderStatus','lastStatus',
+ const control=new Function('provider','editor','store','sessionRecovery','readOnly','analyze','position','renderStatus','lastStatus','clearReconnectNotice',
   `let closed=false,initialSynced=false;\n${handlerCode}\nreturn {close(){closed=true;},get initialSynced(){return initialSynced;}};`
- )(provider,editor,store,sessionRecovery,()=>observe('readOnly'),()=>observe('analyze'),()=>observe('position'),status=>events.push({type:'renderStatus',status}),lastStatus);
+ )(provider,editor,store,sessionRecovery,()=>observe('readOnly'),()=>observe('analyze'),()=>observe('position'),status=>events.push({type:'renderStatus',status}),lastStatus,()=>{notices.cleared++;});
  assert.equal(callbacks.size,1,'actual registration installed a callback');
  return {
   events,lastStatus,
@@ -48,6 +48,7 @@ function harness(handlerCode=code){
   calls:type=>events.filter(event=>event.type===type),
   get view(){return view();},get state(){return {...state};},
   get initialSynced(){return control.initialSynced;},
+  get noticesCleared(){return notices.cleared;},
   get editorWrites(){return events.filter(event=>event.type==='setPosition'||event.type==='setScrollTop');},
  };
 }
@@ -58,6 +59,7 @@ function firstSync(handlerCode=code){
  assert.deepEqual(h.view,before,'false must not normalize the initial view');
  assert.equal(h.initialSynced,false);
  assert.deepEqual(h.state,{initialSynced:false});
+ assert.equal(h.noticesCleared,0,'false does not clear a reconnect notice');
  assert.deepEqual(h.events.map(event=>event.type),['store','readOnly'],'false neither analyzes nor resets recovery');
  const offset=h.events.length;
  h.emit(true);
@@ -67,6 +69,7 @@ function firstSync(handlerCode=code){
  assert.deepEqual(h.calls('setPosition').map(event=>event.position),[start]);
  assert.deepEqual(h.calls('setScrollTop').map(event=>event.scrollTop),[0]);
  assert.equal(h.calls('reset').length,1);
+ assert.equal(h.noticesCleared,1,'a successful sync clears the stale disconnect notice');
  assert.deepEqual(h.events.slice(offset).map(event=>event.type),['setPosition','setScrollTop','reset','store','readOnly','analyze','position','renderStatus']);
  for(const type of ['analyze','position']){
   assert.equal(h.calls(type).length,1);
@@ -93,11 +96,13 @@ function reconnect(handlerCode=code){
   assert.equal(h.initialSynced,true);
   assert.deepEqual(h.state,{initialSynced:true});
   assert.equal(h.calls('reset').length,resets,'false does not reset recovery');
+  assert.equal(h.noticesCleared,index+1,'false does not clear a reconnect notice');
   assert.deepEqual(h.events.slice(offset).map(event=>event.type),['store','readOnly']);
   h.emit(true);
   assert.deepEqual(h.view,userView,'reconnect preserves cursor, reverse selection and scroll');
   assert.equal(h.editorWrites.length,2,'only the first sync writes editor position/scroll');
   assert.equal(h.calls('reset').length,index+2,'every successful reconnect still resets recovery');
+  assert.equal(h.noticesCleared,index+2,'every successful reconnect clears the stale notice');
   assert.deepEqual(h.events.slice(offset).map(event=>event.type),['store','readOnly','reset','store','readOnly','analyze','position','renderStatus']);
   for(const type of ['analyze','position'])assert.deepEqual(h.calls(type).at(-1).view,userView,type+' observes the retained user view');
   assert.equal(h.calls('renderStatus').at(-1).status,h.lastStatus);
