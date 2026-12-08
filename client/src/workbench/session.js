@@ -10,6 +10,7 @@ import {appUrl,appWsUrl} from '../app-root.js';
 import {renderMarkdown} from '../preview.js';
 import {createPreviewPipeline} from '../preview-pipeline.js';
 import {registerMarkdown} from '../monaco-features.js';
+import {editorThemeName,registerEditorThemes} from '../editor-theme.js';
 import {connectMonacoPreview} from '../monaco-preview-sync.js';
 import {imageMarkdown} from '../embedded-images-core.js';
 import {keepSession,recoverSession,watchSessionRecovery} from '../presence.js';
@@ -48,7 +49,8 @@ export function mountSession({editorHost,previewHost,store}){
   else {const response=await fetch(appUrl('api/doc/'+encodeURIComponent(sid)),{signal:fetchAbort.signal});data=await response.json();if(!response.ok||!data.ok)throw Error(data.error||'文稿加载失败');}
   if(closed)return;authorized=!!data.canWrite;const initial=data.content.replace(/\r\n/g,'\n');store.set({name:data.name,eol:data.eol==='\r\n'?'CRLF':'LF'});document.title=data.name+' · Markdown';
   model=monaco.editor.createModel('','markdown',monaco.Uri.parse('inmemory://wopi/'+data.collab.roomId+'/'+encodeURIComponent(data.name)));model.setEOL(monaco.editor.EndOfLineSequence.LF);
-  editor=monaco.editor.create(editorHost,{model,readOnly:true,automaticLayout:true,theme:document.documentElement.classList.contains('dark')?'vs-dark':'vs',wordWrap:'on',fontSize:14,lineHeight:23,fontFamily:'"Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono", monospace',minimap:{enabled:false},scrollBeyondLastLine:false,tabSize:4,insertSpaces:true,padding:{top:14,bottom:24},lineNumbersMinChars:3,glyphMargin:false,renderLineHighlight:'gutter',overviewRulerBorder:false,hideCursorInOverviewRuler:true,scrollbar:{verticalScrollbarSize:9,horizontalScrollbarSize:9},find:{addExtraSpaceOnTop:false},accessibilitySupport:'auto',wordBasedSuggestions:'off',quickSuggestions:{other:true,strings:true,comments:false},autoSurround:'always'});
+  registerEditorThemes(monaco);
+  editor=monaco.editor.create(editorHost,{model,readOnly:true,automaticLayout:true,theme:editorThemeName(document.documentElement.classList.contains('dark')),wordWrap:'on',fontSize:14,lineHeight:23,fontFamily:'"Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono", monospace',minimap:{enabled:false},scrollBeyondLastLine:false,tabSize:4,insertSpaces:true,padding:{top:14,bottom:24},lineNumbersMinChars:3,glyphMargin:false,renderLineHighlight:'gutter',overviewRulerBorder:false,hideCursorInOverviewRuler:true,scrollbar:{verticalScrollbarSize:9,horizontalScrollbarSize:9},find:{addExtraSpaceOnTop:false},accessibilitySupport:'auto',wordBasedSuggestions:'off',quickSuggestions:{other:true,strings:true,comments:false},autoSurround:'always'});
   features=registerMarkdown(monaco);previewSync=connectMonacoPreview(editor,previewHost);pipeline=createPreviewPipeline({fallback:renderMarkdown,render(html,duration){if(closed)return;const top=previewHost.scrollTop;previewHost.innerHTML=html;previewHost.scrollTop=top;previewSync.afterRender();store.set({duration});},onError:notice});
   ydoc=new Y.Doc();const ytext=ydoc.getText('markdown');if(demo)ytext.insert(0,initial);
   else {provider=new WebsocketProvider(appWsUrl('collab'),data.collab.roomId,ydoc,{params:{sid},connect:false,disableBc:true,maxBackoffTime:5000});provider.messageHandlers[4]=(_encoder,decoder)=>{try{void renderStatus(JSON.parse(decoding.readVarString(decoder)));}catch{notice('协作状态消息无效');}};}
@@ -102,7 +104,7 @@ export function mountSession({editorHost,previewHost,store}){
   const imageInput=async e=>{const file=[...(e.clipboardData?.files||e.dataTransfer?.files||[])].find(f=>f.type.startsWith('image/'));if(!file||snapshot().readOnly)return;e.preventDefault();try{const bytes=new Uint8Array(await file.arrayBuffer());if(closed||snapshot().readOnly)return;const md=imageMarkdown(bytes,file.name||'图片');editor.executeEdits('image-paste',[{range:editor.getSelection(),text:md,forceMoveMarkers:true}]);notice('图片已嵌入 Markdown 正文，随文稿保存');}catch(err){notice(err.message);}};
   const editorNode=editor.getDomNode();editorNode.addEventListener('paste',imageInput,true);editorNode.addEventListener('drop',imageInput,true);cleanups.push(()=>{editorNode.removeEventListener('paste',imageInput,true);editorNode.removeEventListener('drop',imageInput,true);});
   const links=e=>{const a=e.target.closest('a[href]');if(!a)return;const href=a.getAttribute('href');if(href.startsWith('#')){e.preventDefault();try{goToHeading(decodeURIComponent(href.slice(1)));}catch{}}else if(!/^(https?:|mailto:)/i.test(href)){e.preventDefault();notice('WOPI 未提供相对文件读取权限：'+href);}};previewHost.addEventListener('click',links);cleanups.push(()=>previewHost.removeEventListener('click',links));
-  themeCleanup=followTheme(dark=>monaco.editor.setTheme(dark?'vs-dark':'vs'));
+  themeCleanup=followTheme(dark=>monaco.editor.setTheme(editorThemeName(dark)));
   if(query.has('qa')){globalThis.__wopiQA=controller;globalThis.__workbenchQA={store,controller,mountCount:(globalThis.__workbenchMounts=(globalThis.__workbenchMounts||0)+1)};}
  }
  const beforeUnload=e=>{if(allowUnload)return;if(controller.hasUnsaved()){recovery?.flush();e.preventDefault();e.returnValue='';}};

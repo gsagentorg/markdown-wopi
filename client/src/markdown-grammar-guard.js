@@ -31,12 +31,33 @@ export function patchMarkdownGrammar(grammar = markdownGrammar) {
   return { patched: replaced > 0, replaced, reason: replaced > 0 ? 'ok' : 'upstream rule not found' };
 }
 
+
+// Upstream's markdown grammar has no GFM strikethrough rule: `~~text~~` tokenises as plain text,
+// so the theme has nothing to decorate. Insert one next to the emphasis rules, before them so a
+// struck range is not split up by the single-asterisk rule. Content excludes backslashes and
+// tildes, and @escapes keeps escaped characters intact; a single `~` and `~~~` fences are
+// untouched because the opener requires exactly two tildes followed by a non-tilde.
+const STRIKETHROUGH_RULE = [/~~([^\\~]|@escapes)+~~/, 'emphasis.strikethrough'];
+const EMPHASIS_RULE = String.raw`\*([^\\*]|@escapes)+\*`;
+
+export function patchMarkdownStrikethrough(grammar = markdownGrammar) {
+  const t = grammar?.tokenizer;
+  if (!t || !Array.isArray(t.linecontent)) return { patched: false, inserted: 0, reason: 'no linecontent state' };
+  if (grammar.__wopiStrikethrough) return { patched: false, inserted: 0, reason: 'already patched' };
+  const index = t.linecontent.findIndex((rule) => Array.isArray(rule) && rule[0] instanceof RegExp && rule[0].source === EMPHASIS_RULE);
+  if (index < 0) return { patched: false, inserted: 0, reason: 'upstream emphasis rule not found' };
+  t.linecontent.splice(index, 0, STRIKETHROUGH_RULE);
+  grammar.__wopiStrikethrough = true;
+  return { patched: true, inserted: 1, reason: 'ok' };
+}
+
 export function registerSafeMarkdownTokens(monaco) {
   const result = patchMarkdownGrammar();
+  const strikethrough = patchMarkdownStrikethrough();
   // Mutating the shared grammar is enough for the lazy loader; setting the provider keeps it
   // correct if the language was already registered before this module ran.
   monaco.languages.setMonarchTokensProvider('markdown', markdownGrammar);
-  return result;
+  return { ...result, strikethrough };
 }
 
 export const angleGuard = GUARD;

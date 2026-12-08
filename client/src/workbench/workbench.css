@@ -13,3 +13,7 @@
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important}}
 
 .build-info{margin:0 0 20px;font-size:12px;line-height:1.7}.build-info dt{color:var(--muted);margin-top:12px}.build-info dd{margin:3px 0 0;overflow-wrap:anywhere;user-select:text}.build-info code{font-family:monospace}.about-dialog{max-height:calc(100dvh - 32px);overflow:auto}
+
+/* :root disables synthesized faces for the UI, but the editor's CJK fallback has no real italic
+   face, so italic CJK stayed upright. Allow style synthesis inside the Monaco pane only. */
+.monaco-editor{font-synthesis:style}
