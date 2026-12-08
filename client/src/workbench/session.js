@@ -14,6 +14,8 @@ import {connectMonacoPreview} from '../monaco-preview-sync.js';
 import {imageMarkdown} from '../embedded-images-core.js';
 import {keepSession,recoverSession,watchSessionRecovery} from '../presence.js';
 import {createRecoveryController} from './recovery-controller.js';
+import {createSelectionHistory} from './selection-history.js';
+import {createWrapController} from './selection-wrap.js';
 import {activeHeading,mayReload,outlineAnchorLine} from './state.js';
 import {demoDocument} from './demo.js';
 import '../code-colors.css';
@@ -23,7 +25,7 @@ globalThis.MonacoEnvironment={getWorker:()=>new Worker(appUrl('static/monaco/edi
 // React owns views. This controller owns exactly one Monaco/Y.Doc/provider lifecycle.
 export function mountSession({editorHost,previewHost,store}){
  const params=new URLSearchParams(location.hash.slice(1)),query=new URLSearchParams(location.search),sid=params.get('s'),demo=query.get('demo')==='1';
- let editor,model,provider,ydoc,binding,undo,recovery,pipeline,previewSync,features,presence,sessionRecovery,data,lastStatus={},closed=false,initialSynced=false,authorized=false,renderToken=0,timer,themeCleanup,allowUnload=false,headingFrame;
+ let editor,model,provider,ydoc,binding,undo,selectionHistory,recovery,pipeline,previewSync,features,presence,sessionRecovery,data,lastStatus={},closed=false,initialSynced=false,authorized=false,renderToken=0,timer,themeCleanup,allowUnload=false,headingFrame;
  const disposables=[],cleanups=[],fetchAbort=new AbortController();
  const snapshot=()=>store.getSnapshot(),notice=text=>!closed&&store.set({notice:text}),serialize=()=>model?.getValue().replace(/\n/g,data?.eol||'\n')||'';
  function readOnly(){const ro=!canEdit({authorized,blocked:!!lastStatus.blocked,initialSynced,pendingRecovery:recovery?.pending||snapshot().recovery?.pending});editor?.updateOptions({readOnly:ro});store.set({readOnly:ro,authorized});}
@@ -53,25 +55,15 @@ export function mountSession({editorHost,previewHost,store}){
   ydoc=new Y.Doc();const ytext=ydoc.getText('markdown');if(demo)ytext.insert(0,initial);
   else {provider=new WebsocketProvider(appWsUrl('collab'),data.collab.roomId,ydoc,{params:{sid},connect:false,disableBc:true,maxBackoffTime:5000});provider.messageHandlers[4]=(_encoder,decoder)=>{try{void renderStatus(JSON.parse(decoding.readVarString(decoder)));}catch{notice('协作状态消息无效');}};}
   binding=new MonacoBinding(ytext,model,new Set([editor]),provider?.awareness);undo=new Y.UndoManager(ytext,{trackedOrigins:new Set([binding])});
-  editor.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyZ,()=>undo.undo());editor.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyMod.Shift|monaco.KeyCode.KeyZ,()=>undo.redo());editor.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyY,()=>undo.redo());editor.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyS,save);editor.addCommand(monaco.KeyMod.Alt|monaco.KeyCode.KeyZ,()=>controller.setWrapped(!snapshot().wrapped));
-  const wrapPairs={'*':'*','_':'_','~':'~','$':'$'};
-  const wrapSelection=e=>{
-   const browser=e.browserEvent,key=browser?.key||'',pair=wrapPairs[key];
-   if(!pair||snapshot().readOnly||browser?.isComposing||browser?.keyCode===229||e.ctrlKey||e.metaKey||e.altKey||browser?.ctrlKey||browser?.metaKey||browser?.altKey)return;
-   const selections=editor.getSelections();
-   // Let Monaco handle ordinary typing (including mixed cursor/selection input).
-   if(!selections?.length||selections.some(sel=>sel.isEmpty()))return;
-   const spans=selections.map(sel=>({sel,start:model.getOffsetAt(sel.getStartPosition()),end:model.getOffsetAt(sel.getEndPosition())}));
-   const edits=spans.map(({sel})=>({range:sel,text:key+model.getValueInRange(sel)+pair,forceMoveMarkers:true}));
-   e.preventDefault();e.stopPropagation();
-   editor.executeEdits('wrap-selection',edits,()=>spans.map(({sel,start,end})=>{
-    const shift=spans.reduce((sum,other)=>sum+(other.end<=start?key.length+pair.length:0),0);
-    const first=model.getPositionAt(start+shift+key.length),last=model.getPositionAt(end+shift+key.length);
-    const backward=sel.selectionStartLineNumber===sel.endLineNumber&&sel.selectionStartColumn===sel.endColumn;
-    return backward?new monaco.Selection(last.lineNumber,last.column,first.lineNumber,first.column):new monaco.Selection(first.lineNumber,first.column,last.lineNumber,last.column);
-   }));
-  };
-  disposables.push(editor.onKeyDown(wrapSelection));
+  selectionHistory=createSelectionHistory({editor,model,monaco,undoManager:undo});
+  editor.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyZ,()=>selectionHistory.undo());editor.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyMod.Shift|monaco.KeyCode.KeyZ,()=>selectionHistory.redo());editor.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyY,()=>selectionHistory.redo());editor.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyS,save);editor.addCommand(monaco.KeyMod.Alt|monaco.KeyCode.KeyZ,()=>controller.setWrapped(!snapshot().wrapped));
+  // IME-aware auto-wrap: a literal delimiter keypress in Chinese mode still wraps, while every
+  // key a composition owns is left to the IME. beforeinput confirms what keydown could not.
+  const wrap=createWrapController({editor,model,monaco,isReadOnly:()=>!!snapshot().readOnly,history:selectionHistory});
+  disposables.push(editor.onKeyDown(wrap.handleKeyDown));
+  const wrapNode=editor.getDomNode(),onBeforeInput=e=>wrap.handleBeforeInput(e),cancelWrap=()=>wrap.cancel();
+  wrapNode.addEventListener('beforeinput',onBeforeInput,true);wrapNode.addEventListener('compositionstart',cancelWrap,true);wrapNode.addEventListener('focusout',cancelWrap,true);
+  cleanups.push(()=>{wrapNode.removeEventListener('beforeinput',onBeforeInput,true);wrapNode.removeEventListener('compositionstart',cancelWrap,true);wrapNode.removeEventListener('focusout',cancelWrap,true);});
   disposables.push(model.onDidChangeContent(updateDocument),editor.onDidChangeCursorSelection(position),editor.onDidScrollChange(e=>{if(e.scrollTopChanged)scheduleHeadingSync();}));
   if(!demo){try{pruneDrafts(globalThis.localStorage);}catch{}}
   // Draft storage is a write-side safety net. A viewer that was never granted write access
@@ -109,6 +101,6 @@ export function mountSession({editorHost,previewHost,store}){
  const pageHide=e=>{if(e.persisted){recovery?.flush();provider?.disconnect();}else destroy();};
  const pageShow=e=>{if(e.persisted&&!closed){recovery?.flush();void sessionRecovery?.recover();}};
  window.addEventListener('beforeunload',beforeUnload);window.addEventListener('pagehide',pageHide);window.addEventListener('pageshow',pageShow);
- function destroy(){if(closed)return;closed=true;renderToken++;fetchAbort.abort();clearTimeout(timer);cancelAnimationFrame(headingFrame);presence?.stop();sessionRecovery?.stop();recovery?.destroy();provider?.destroy();binding?.destroy();undo?.destroy();disposables.forEach(d=>d.dispose());cleanups.forEach(fn=>fn());pipeline?.destroy();previewSync?.destroy();features?.destroy();themeCleanup?.();editor?.dispose();model?.dispose();ydoc?.destroy();window.removeEventListener('beforeunload',beforeUnload);window.removeEventListener('pagehide',pageHide);window.removeEventListener('pageshow',pageShow);if(!demo&&sid)try{navigator.sendBeacon(appUrl('api/unlock/'+sid));}catch{}if(globalThis.__wopiQA===controller)delete globalThis.__wopiQA;}
+ function destroy(){if(closed)return;closed=true;renderToken++;fetchAbort.abort();clearTimeout(timer);cancelAnimationFrame(headingFrame);presence?.stop();sessionRecovery?.stop();recovery?.destroy();provider?.destroy();binding?.destroy();selectionHistory?.destroy();undo?.destroy();disposables.forEach(d=>d.dispose());cleanups.forEach(fn=>fn());pipeline?.destroy();previewSync?.destroy();features?.destroy();themeCleanup?.();editor?.dispose();model?.dispose();ydoc?.destroy();window.removeEventListener('beforeunload',beforeUnload);window.removeEventListener('pagehide',pageHide);window.removeEventListener('pageshow',pageShow);if(!demo&&sid)try{navigator.sendBeacon(appUrl('api/unlock/'+sid));}catch{}if(globalThis.__wopiQA===controller)delete globalThis.__wopiQA;}
  controller.ready=start().catch(e=>{if(!closed)store.set({phase:'error',banner:e.message});});return controller;
 }
