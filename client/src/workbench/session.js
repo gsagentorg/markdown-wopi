@@ -14,7 +14,7 @@ import {connectMonacoPreview} from '../monaco-preview-sync.js';
 import {imageMarkdown} from '../embedded-images-core.js';
 import {keepSession,recoverSession,watchSessionRecovery} from '../presence.js';
 import {createRecoveryController} from './recovery-controller.js';
-import {activeHeading,mayReload,outlineAnchorLine} from './state.js';
+import {activeHeading,mayReload,outlineAnchorLine,DISCONNECT_NOTICE,disconnectNoticeClearance} from './state.js';
 import {demoDocument} from './demo.js';
 import '../code-colors.css';
 import 'katex/dist/katex.min.css';
@@ -25,7 +25,7 @@ export function mountSession({editorHost,previewHost,store}){
  const params=new URLSearchParams(location.hash.slice(1)),query=new URLSearchParams(location.search),sid=params.get('s'),demo=query.get('demo')==='1';
  let editor,model,provider,ydoc,binding,undo,recovery,pipeline,previewSync,features,presence,sessionRecovery,data,lastStatus={},closed=false,initialSynced=false,authorized=false,renderToken=0,timer,themeCleanup,allowUnload=false,headingFrame;
  const disposables=[],cleanups=[],fetchAbort=new AbortController();
- const snapshot=()=>store.getSnapshot(),notice=text=>!closed&&store.set({notice:text}),serialize=()=>model?.getValue().replace(/\n/g,data?.eol||'\n')||'';
+ const snapshot=()=>store.getSnapshot(),notice=text=>!closed&&store.set({notice:text}),clearReconnectNotice=()=>{const next=disconnectNoticeClearance({...snapshot(),synced:!!provider?.synced});if(next)store.set(next);},serialize=()=>model?.getValue().replace(/\n/g,data?.eol||'\n')||'';
  function readOnly(){const ro=!canEdit({authorized,blocked:!!lastStatus.blocked,initialSynced,pendingRecovery:recovery?.pending||snapshot().recovery?.pending});editor?.updateOptions({readOnly:ro});store.set({readOnly:ro,authorized});}
  async function renderStatus(state){if(closed)return;lastStatus=state||lastStatus;const token=++renderToken;store.set({status:{...lastStatus},connected:!!provider?.wsconnected});readOnly();if(lastStatus.blocked){store.set({banner:'文件锁、权限或恢复状态冲突：'+lastStatus.blocked+'。当前正文仍可下载。',bannerKind:'blocked'});return;}if(demo||!model||!provider?.synced)return;
   const text=serialize(),bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));if(closed||token!==renderToken||text!==serialize())return;const hash=Array.from(new Uint8Array(bytes),n=>n.toString(16).padStart(2,'0')).join('');if(hash===lastStatus.persistedHash){store.set({localDirty:false});recovery?.saved(text);}else store.set({localDirty:true});
@@ -82,8 +82,8 @@ export function mountSession({editorHost,previewHost,store}){
   if(provider){
    // An empty Y.Text's relative selection resolves to EOF after its first remote insert.
    // Sync step 2 has already applied that insert; normalize only the initial view, not reconnects.
-   provider.on('sync',synced=>{if(closed)return;if(synced){if(!initialSynced){editor.setPosition({lineNumber:1,column:1});editor.setScrollTop(0);}initialSynced=true;sessionRecovery?.reset();}store.set({initialSynced});readOnly();if(synced){analyze();position();void renderStatus(lastStatus);}});
-   provider.on('status',e=>{if(closed)return;store.set({connected:e.status==='connected'});if(e.status!=='connected'&&initialSynced)notice('连接断开，本地修改保留并等待合并');readOnly();void renderStatus(lastStatus);});
+   provider.on('sync',synced=>{if(closed)return;if(synced){if(!initialSynced){editor.setPosition({lineNumber:1,column:1});editor.setScrollTop(0);}initialSynced=true;sessionRecovery?.reset();}store.set({initialSynced});readOnly();if(synced){clearReconnectNotice();analyze();position();void renderStatus(lastStatus);}});
+   provider.on('status',e=>{if(closed)return;store.set({connected:e.status==='connected'});if(e.status!=='connected'&&initialSynced)notice(DISCONNECT_NOTICE);else clearReconnectNotice();readOnly();void renderStatus(lastStatus);});
    const terminal=event=>{if(event?.code===4403&&(!authorized||lastStatus.blocked)){recovery?.flush();provider.disconnect();sessionRecovery?.stop();readOnly();notice('房间已变为只读或存在冲突，本地修改仍保留，请下载副本后处理');return;}authorized=false;lastStatus={...lastStatus,expired:true};recovery?.flush();provider.disconnect();sessionRecovery?.stop();readOnly();store.set({banner:'会话已过期或权限被拒绝，已切换为只读；修改已保留在本机草稿。请下载副本或从 Cloudreve 重新打开。',bannerKind:'session'});};
    sessionRecovery=recoverSession({flush:()=>recovery?.flush(),reopen:()=>fetch(appUrl('api/doc/'+encodeURIComponent(sid)),{signal:fetchAbort.signal}),reconnect(next){
     if(closed)return;
