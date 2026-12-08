@@ -1,5 +1,13 @@
 name: docker
 
+# 双架构（linux/amd64 + linux/arm64）发布，两种模式（刻意如此）：
+#   pull_request            → 两个架构各自只构建，不推送（没有凭据，也不该产生制品）
+#   push(main)/release/手动 → 每架构先推临时 tag :tmp-<full-sha>-<arch>，merge 作业再把两者
+#                             合成一份多架构 manifest 打到正式 tag
+# 架构断言分两层：每个 build 作业用 --load 把**本架构**镜像装进 docker 查 config；
+# merge 作业再确认远端 manifest list 同时含 amd64/arm64，并把正式 tag 拉回来查一次。
+# GHCR 用内置 GITHUB_TOKEN，无需仓库 secret。
+
 on:
   push:
     branches: [main]
@@ -23,18 +31,190 @@ on:
       - server-state.cjs
       - collaboration.cjs
       - client/**
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      extra_tag:
+        description: 额外打的 tag（留空则只按规则自动打）
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE: ${{ github.repository }}   # ghcr.io/<owner>/<repo>
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    # amd64 用 x86 runner；arm64 优先原生 ARM runner（public 仓库免费）。
+    # 若 ubuntu-24.04-arm 这个 label 不可用，就改回 ubuntu-latest —— 那时 QEMU 一步会接手。
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Is this build native?
+        id: native
+        run: |
+          m="$(uname -m)"
+          echo "machine=$m" >> "$GITHUB_OUTPUT"
+          if { [ "$m" = "aarch64" ] && [ "${{ matrix.arch }}" = "arm64" ]; } ||
+             { [ "$m" = "x86_64" ] && [ "${{ matrix.arch }}" = "amd64" ]; }; then
+            echo "emulate=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "emulate=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up QEMU (only for the non-native case)
+        if: steps.native.outputs.emulate == 'true'
+        uses: docker/setup-qemu-action@v3
+        with:
+          image: tonistiigi/binfmt:latest
+          platforms: arm64
+
       - uses: docker/setup-buildx-action@v3
-      - name: Build image
+
+      - name: Decide whether to publish
+        id: mode
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to GHCR
+        if: steps.mode.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata (per architecture)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE }}
+          tags: |
+            type=raw,value=tmp-${{ github.sha }}-${{ matrix.arch }}
+
+      - name: Build and push linux/${{ matrix.arch }}
         uses: docker/build-push-action@v6
         with:
           context: .
-          push: false
-          tags: markdown-wopi:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # .dockerignore 排除了 .git，容器里 git rev-parse 必然失败；不传身份
+          # 前端「关于」就会显示 unknown(状态未知)。CI checkout 干净 ⇒ dirty=false。
+          build-args: |
+            BUILD_GIT_HASH=${{ github.sha }}
+            BUILD_GIT_DIRTY=false
+          platforms: linux/${{ matrix.arch }}
+          push: ${{ steps.mode.outputs.push }}
+          tags: ${{ steps.mode.outputs.push == 'true' && format('{0}/{1}:tmp-{2}-{3}', env.REGISTRY, env.IMAGE, github.sha, matrix.arch) || '' }}
+          # labels 在这里上（而不是 merge 作业）：imagetools create 只把子清单按 digest 引用进
+          # index，不会重写子镜像的 config。没这几行镜像里就没有
+          # org.opencontainers.image.revision/source（改多架构时我丢过一次，已实测到）。
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.title=markdown-wopi
+          # 单架构、单清单：provenance/sbom 关掉，拉取侧不会遇到 attestation 多清单
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+
+      - name: Assert this architecture's image config
+        run: |
+          set -euo pipefail
+          # --load 只把镜像导入 docker 存储，不需要执行它 ⇒ QEMU 场景也能查 config
+          docker buildx build --platform linux/${{ matrix.arch }} --build-arg BUILD_GIT_HASH=${{ github.sha }} --build-arg BUILD_GIT_DIRTY=false --load -t mw-check:${{ matrix.arch }} .
+          img="docker image inspect mw-check:${{ matrix.arch }}"
+          arch="$($img --format '{{.Architecture}}')"
+          echo "architecture: $arch"
+          [ "$arch" = "${{ matrix.arch }}" ] || { echo "wrong arch in image: $arch"; exit 1; }
+          hc="$($img --format '{{json .Config.Healthcheck}}')"
+          echo "healthcheck: $hc"
+          { [ "$hc" != '<no value>' ] && [ "$hc" != 'null' ]; } || { echo 'HEALTHCHECK missing'; exit 1; }
+          uid="$($img --format '{{.Config.User}}')"
+          echo "runs as user: $uid"
+          [ -n "$uid" ] || { echo 'image is not running as a non-root user'; exit 1; }
+          os="$($img --format '{{.Os}}')"
+          echo "os: $os"
+          [ "$os" = 'linux' ]
+
+  merge:
+    needs: build
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata (official tags)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha
+            type=raw,value=${{ github.event.inputs.extra_tag }},enable=${{ github.event.inputs.extra_tag != '' }}
+
+      - name: Merge linux/amd64 + linux/arm64 into one manifest list
+        env:
+          OFFICIAL_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          base="${{ env.REGISTRY }}/${{ env.IMAGE }}"
+          # 注意：:tmp-<sha>-<arch> 两个 tag 是**承重**的 —— imagetools create 不子复制子清单，
+          # 正式清单直接按 digest 引用它们。删掉 tmp tag 会让多架构清单变成悬空引用，故不清理。
+          refs=()
+          for arch in amd64 arm64; do
+            ref="$base:tmp-${{ github.sha }}-$arch"
+            docker buildx imagetools inspect "$ref" >/dev/null   # 少任何一个都直接失败，别合成半份
+            refs+=("$ref")
+          done
+          args=()
+          while IFS= read -r t; do
+            [ -n "$t" ] && args+=(-t "$t")
+          done <<< "$OFFICIAL_TAGS"
+          echo "merging ${refs[*]} -> ${args[*]}"
+          docker buildx imagetools create "${args[@]}" "${refs[@]}"
+
+      - name: Pull it back and assert both arches survived
+        env:
+          OFFICIAL_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          ref="$(printf '%s\n' "$OFFICIAL_TAGS" | sed -n '1p')"
+          docker buildx imagetools inspect "$ref" | tee /tmp/inspect.txt
+          grep -Eq 'linux/amd64' /tmp/inspect.txt || { echo 'amd64 missing from the list'; exit 1; }
+          grep -Eq 'linux/arm64' /tmp/inspect.txt || { echo 'arm64 missing from the list'; exit 1; }
+          docker pull -q "$ref" >/dev/null
+          hc="$(docker image inspect "$ref" --format '{{json .Config.Healthcheck}}')"
+          echo "healthcheck (native pull): $hc"
+          { [ "$hc" != '<no value>' ] && [ "$hc" != 'null' ]; } || { echo 'HEALTHCHECK lost in the published image'; exit 1; }
+          labels="$(docker image inspect "$ref" --format '{{json .Config.Labels}}')"
+          echo "labels: $labels"
+          grep -q 'org.opencontainers.image.revision' <<<"$labels" || { echo 'published image lost its provenance labels'; exit 1; }
+          echo "done: $ref"

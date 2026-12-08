@@ -4,24 +4,26 @@ import {MonacoBinding} from 'y-monaco';
 import {WebsocketProvider} from 'y-websocket';
 import * as decoding from 'lib0/decoding';
 import {canEdit} from '../editor-state.js';
+import {pruneDrafts} from '../draft-store.js';
 import {followTheme} from '../theme.js';
+import {appUrl,appWsUrl} from '../app-root.js';
 import {renderMarkdown} from '../preview.js';
 import {createPreviewPipeline} from '../preview-pipeline.js';
 import {registerMarkdown} from '../monaco-features.js';
 import {connectMonacoPreview} from '../monaco-preview-sync.js';
 import {imageMarkdown} from '../embedded-images-core.js';
-import {keepSession} from '../presence.js';
+import {keepSession,recoverSession,watchSessionRecovery} from '../presence.js';
 import {createRecoveryController} from './recovery-controller.js';
-import {activeHeading,mayReload} from './state.js';
+import {activeHeading,mayReload,outlineAnchorLine} from './state.js';
 import {demoDocument} from './demo.js';
 import '../code-colors.css';
 import 'katex/dist/katex.min.css';
 
-globalThis.MonacoEnvironment={getWorker:()=>new Worker('/static/monaco/editor.worker.js')};
+globalThis.MonacoEnvironment={getWorker:()=>new Worker(appUrl('static/monaco/editor.worker.js'))};
 // React owns views. This controller owns exactly one Monaco/Y.Doc/provider lifecycle.
 export function mountSession({editorHost,previewHost,store}){
  const params=new URLSearchParams(location.hash.slice(1)),query=new URLSearchParams(location.search),sid=params.get('s'),demo=query.get('demo')==='1';
- let editor,model,provider,ydoc,binding,undo,recovery,pipeline,previewSync,features,presence,data,lastStatus={},closed=false,initialSynced=false,authorized=false,renderToken=0,timer,themeCleanup,allowUnload=false;
+ let editor,model,provider,ydoc,binding,undo,recovery,pipeline,previewSync,features,presence,sessionRecovery,data,lastStatus={},closed=false,initialSynced=false,authorized=false,renderToken=0,timer,themeCleanup,allowUnload=false,headingFrame;
  const disposables=[],cleanups=[],fetchAbort=new AbortController();
  const snapshot=()=>store.getSnapshot(),notice=text=>!closed&&store.set({notice:text}),serialize=()=>model?.getValue().replace(/\n/g,data?.eol||'\n')||'';
  function readOnly(){const ro=!canEdit({authorized,blocked:!!lastStatus.blocked,initialSynced,pendingRecovery:recovery?.pending||snapshot().recovery?.pending});editor?.updateOptions({readOnly:ro});store.set({readOnly:ro,authorized});}
@@ -32,6 +34,10 @@ export function mountSession({editorHost,previewHost,store}){
  function analyze(){if(!model||closed)return;const headings=features.analyze(model).headings;store.set({headings,activeHeading:activeHeading(headings,editor.getPosition()?.lineNumber||1)});pipeline.update(model.getValue());}
  function updateDocument(){if(closed)return;renderToken++;recovery?.changed(serialize());store.set({localDirty:!demo});clearTimeout(timer);timer=setTimeout(analyze,100);}
  function position(){if(!editor||closed)return;const p=editor.getPosition(),selection=editor.getSelection();if(!p)return;store.set({cursor:{line:p.lineNumber,column:p.column,selected:selection?model.getValueLengthInRange(selection):0},activeHeading:activeHeading(snapshot().headings,p.lineNumber)});previewSync?.selection();}
+ // Scrolling (wheel, preview-linked, programmatic reveal) never fires cursor events; without
+ // this the outline highlight freezes on the last cursor section. rAF-throttled per frame.
+ function syncHeadingFromViewport(){if(!editor||closed)return;const ranges=editor.getVisibleRanges();if(!ranges.length)return;store.set({activeHeading:activeHeading(snapshot().headings,outlineAnchorLine(ranges,editor.getPosition()?.lineNumber))});}
+ function scheduleHeadingSync(){cancelAnimationFrame(headingFrame);headingFrame=requestAnimationFrame(()=>{headingFrame=null;syncHeadingFromViewport();});}
  function refreshPeers(){if(!provider||closed)return;const peers=[];for(const [id,state]of provider.awareness.getStates()){if(state.user)peers.push({id,user:state.user});}store.set({peers});}
  function download(text=serialize(),prefix=''){if(!model)return;const url=URL.createObjectURL(new Blob([text],{type:'text/markdown;charset=utf-8'})),a=document.createElement('a');a.href=url;a.download=prefix+(data.name||'document.md');a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
  function save(){if(demo)return notice('这是本机界面预览，不写入任何文件');if(lastStatus.expired)return notice('会话已过期：修改已保存在本机草稿，请下载副本或从 Cloudreve 重新打开后恢复');if(!provider?.wsconnected||!provider.synced||!authorized||lastStatus.blocked||recovery?.pending)return notice('尚未连接到可写房间，请保留或下载本机副本');provider.ws.send(new Uint8Array([5]));}
@@ -41,7 +47,7 @@ export function mountSession({editorHost,previewHost,store}){
   // re-negotiated after a successful merge instead of only flipping a flag.
   if(demo||!sid||closed)return;
   try{
-   const r=await fetch('/api/doc/'+encodeURIComponent(sid));const j=await r.json();
+   const r=await fetch(appUrl('api/doc/'+encodeURIComponent(sid)));const j=await r.json();
    if(!r.ok||!j.ok)return;
    authorized=!!j.canWrite;
    if(j.collab&&j.collab.status)lastStatus=j.collab.status;
@@ -51,31 +57,61 @@ export function mountSession({editorHost,previewHost,store}){
    if(j.canWrite&&provider){provider.disconnect();setTimeout(()=>{if(!closed)provider.connect();},400);}
   }catch{}
  }
- const controller={get editor(){return editor;},get model(){return model;},get provider(){return provider;},get ydoc(){return ydoc;},get status(){return lastStatus;},get undo(){return undo;},save,download,goToHeading,quickOutline(){editor?.getAction('editor.action.quickOutline')?.run();},focus(){editor?.focus();},layout(){if(!closed)requestAnimationFrame(()=>!closed&&editor?.layout());},setWrapped(value){editor?.updateOptions({wordWrap:value?'on':'off'});store.set({wrapped:value});},setSyncScroll(value){if(snapshot().syncScroll!==value)previewSync?.toggle();store.set({syncScroll:value});},restoreDraft(){recovery?.restore();readOnly();},discardDraft(){recovery?.discard();readOnly();},downloadDraft(){recovery?.download();},loadConflict(){if(demo||!sid||!lastStatus.blocked)return;store.set({conflictBusy:true,conflict:store.getSnapshot().conflict});fetch('/api/conflict/'+encodeURIComponent(sid)).then(async r=>{const j=await r.json();if(!r.ok||!j.ok)throw Error(j.error||('HTTP '+r.status));store.set({conflict:{base:j.base||'',ours:j.ours,theirs:j.theirs,eol:j.eol||'\n'},conflictBusy:false});}).catch(e=>{store.set({conflictBusy:false});notice('读取冲突内容失败：'+e.message);});},closeConflict(){store.set({conflict:null});},resolveConflict(text){if(demo||!sid||typeof text!=='string')return;store.set({conflictBusy:true});fetch('/api/conflict/'+encodeURIComponent(sid),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})}).then(async r=>{const j=await r.json();if(!r.ok||!j.ok)throw Error(j.error||('HTTP '+r.status));store.set({conflict:null,conflictBusy:false});notice('冲突已合并，正在按既有锁流程保存');void reauthorize();}).catch(e=>{store.set({conflictBusy:false});notice('合并保存失败：'+e.message+'；本机内容仍保留，可重试');});},hasUnsaved(){return !mayReload(snapshot());},reload(){allowUnload=true;recovery?.flush();location.reload();},resolveBlocked(){if(demo||!sid||!lastStatus.blocked)return;fetch('/api/resolve/'+encodeURIComponent(sid),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'use-cloud'})}).then(r=>{if(r.ok){allowUnload=true;location.reload();return;}notice('重置失败：HTTP '+r.status+'，请先下载当前内容');}).catch(e=>notice('重置失败：'+e.message));},destroy};
+ const controller={get editor(){return editor;},get model(){return model;},get provider(){return provider;},get ydoc(){return ydoc;},get status(){return lastStatus;},get undo(){return undo;},save,download,goToHeading,quickOutline(){editor?.getAction('editor.action.quickOutline')?.run();},focus(){editor?.focus();},layout(){if(!closed)requestAnimationFrame(()=>!closed&&editor?.layout());},setWrapped(value){editor?.updateOptions({wordWrap:value?'on':'off'});store.set({wrapped:value});},setSyncScroll(value){if(snapshot().syncScroll!==value)previewSync?.toggle();store.set({syncScroll:value});},restoreDraft(){recovery?.restore();readOnly();},discardDraft(){recovery?.discard();readOnly();},downloadDraft(){recovery?.download();},loadConflict(){if(demo||!sid||!lastStatus.blocked)return;store.set({conflictBusy:true,conflict:store.getSnapshot().conflict});fetch(appUrl('api/conflict/'+encodeURIComponent(sid))).then(async r=>{const j=await r.json();if(!r.ok||!j.ok)throw Error(j.error||('HTTP '+r.status));store.set({conflict:{base:j.base||'',ours:j.ours,theirs:j.theirs,eol:j.eol||'\n'},conflictBusy:false});}).catch(e=>{store.set({conflictBusy:false});notice('读取冲突内容失败：'+e.message);});},closeConflict(){store.set({conflict:null});},resolveConflict(text){if(demo||!sid||typeof text!=='string')return;store.set({conflictBusy:true});fetch(appUrl('api/conflict/'+encodeURIComponent(sid)),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})}).then(async r=>{const j=await r.json();if(!r.ok||!j.ok)throw Error(j.error||('HTTP '+r.status));store.set({conflict:null,conflictBusy:false});notice('冲突已合并，正在按既有锁流程保存');void reauthorize();}).catch(e=>{store.set({conflictBusy:false});notice('合并保存失败：'+e.message+'；本机内容仍保留，可重试');});},hasUnsaved(){return !mayReload(snapshot());},reload(){allowUnload=true;recovery?.flush();location.reload();},resolveBlocked(){if(demo||!sid||!lastStatus.blocked)return;fetch('/api/resolve/'+encodeURIComponent(sid),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'use-cloud'})}).then(r=>{if(r.ok){allowUnload=true;location.reload();return;}notice('重置失败：HTTP '+r.status+'，请先下载当前内容');}).catch(e=>notice('重置失败：'+e.message));},destroy};
  async function start(){
   store.set({demo});if(!demo&&!sid)throw Error('请从 Cloudreve 打开 Markdown 文件。这个地址需要文件会话。');
   if(demo)data={...demoDocument,eol:'\n',canWrite:true,collab:{status:{},roomId:'demo'}};
-  else {const response=await fetch('/api/doc/'+encodeURIComponent(sid),{signal:fetchAbort.signal});data=await response.json();if(!response.ok||!data.ok)throw Error(data.error||'文稿加载失败');}
+  else {const response=await fetch(appUrl('api/doc/'+encodeURIComponent(sid)),{signal:fetchAbort.signal});data=await response.json();if(!response.ok||!data.ok)throw Error(data.error||'文稿加载失败');}
   if(closed)return;authorized=!!data.canWrite;const initial=data.content.replace(/\r\n/g,'\n');store.set({name:data.name,eol:data.eol==='\r\n'?'CRLF':'LF'});document.title=data.name+' · Markdown';
   model=monaco.editor.createModel('','markdown',monaco.Uri.parse('inmemory://wopi/'+data.collab.roomId+'/'+encodeURIComponent(data.name)));model.setEOL(monaco.editor.EndOfLineSequence.LF);
-  editor=monaco.editor.create(editorHost,{model,readOnly:true,automaticLayout:true,theme:document.documentElement.classList.contains('dark')?'vs-dark':'vs',wordWrap:'on',fontSize:14,lineHeight:23,fontFamily:'"Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono", monospace',minimap:{enabled:false},scrollBeyondLastLine:false,tabSize:4,insertSpaces:true,padding:{top:14,bottom:24},lineNumbersMinChars:3,glyphMargin:false,renderLineHighlight:'gutter',overviewRulerBorder:false,hideCursorInOverviewRuler:true,scrollbar:{verticalScrollbarSize:9,horizontalScrollbarSize:9},find:{addExtraSpaceOnTop:false},accessibilitySupport:'auto',wordBasedSuggestions:'off',autoSurround:'always'});
+  editor=monaco.editor.create(editorHost,{model,readOnly:true,automaticLayout:true,theme:document.documentElement.classList.contains('dark')?'vs-dark':'vs',wordWrap:'on',fontSize:14,lineHeight:23,fontFamily:'"Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono", monospace',minimap:{enabled:false},scrollBeyondLastLine:false,tabSize:4,insertSpaces:true,padding:{top:14,bottom:24},lineNumbersMinChars:3,glyphMargin:false,renderLineHighlight:'gutter',overviewRulerBorder:false,hideCursorInOverviewRuler:true,scrollbar:{verticalScrollbarSize:9,horizontalScrollbarSize:9},find:{addExtraSpaceOnTop:false},accessibilitySupport:'auto',wordBasedSuggestions:'off',quickSuggestions:{other:true,strings:true,comments:false},autoSurround:'always'});
   features=registerMarkdown(monaco);previewSync=connectMonacoPreview(editor,previewHost);pipeline=createPreviewPipeline({fallback:renderMarkdown,render(html,duration){if(closed)return;const top=previewHost.scrollTop;previewHost.innerHTML=html;previewHost.scrollTop=top;previewSync.afterRender();store.set({duration});},onError:notice});
   ydoc=new Y.Doc();const ytext=ydoc.getText('markdown');if(demo)ytext.insert(0,initial);
-  else {provider=new WebsocketProvider(location.origin.replace(/^http/,'ws')+'/collab',data.collab.roomId,ydoc,{params:{sid},connect:false,disableBc:true,maxBackoffTime:5000});provider.messageHandlers[4]=(_encoder,decoder)=>{try{void renderStatus(JSON.parse(decoding.readVarString(decoder)));}catch{notice('协作状态消息无效');}};}
+  else {provider=new WebsocketProvider(appWsUrl('collab'),data.collab.roomId,ydoc,{params:{sid},connect:false,disableBc:true,maxBackoffTime:5000});provider.messageHandlers[4]=(_encoder,decoder)=>{try{void renderStatus(JSON.parse(decoding.readVarString(decoder)));}catch{notice('协作状态消息无效');}};}
   binding=new MonacoBinding(ytext,model,new Set([editor]),provider?.awareness);undo=new Y.UndoManager(ytext,{trackedOrigins:new Set([binding])});
   editor.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyZ,()=>undo.undo());editor.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyMod.Shift|monaco.KeyCode.KeyZ,()=>undo.redo());editor.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyY,()=>undo.redo());editor.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyS,save);editor.addCommand(monaco.KeyMod.Alt|monaco.KeyCode.KeyZ,()=>controller.setWrapped(!snapshot().wrapped));
-  const wrapPairs={'*':'*','_':'_','~':'~'};
-  const wrapSelection=e=>{const key=e.browserEvent?.key||'',pair=wrapPairs[key];if(!pair)return;const sel=editor.getSelection();if(!sel||sel.isEmpty())return;const text=model.getValueInRange(sel);e.preventDefault();e.stopPropagation();editor.executeEdits('wrap-selection',[{range:sel,text:key+text+pair,forceMoveMarkers:true}]);const start=sel.getStartPosition(),end=sel.getEndPosition();editor.setSelection(new monaco.Selection(start.lineNumber,start.column+1,end.lineNumber,end.column+1));};
+  const wrapPairs={'*':'*','_':'_','~':'~','$':'$'};
+  const wrapSelection=e=>{
+   const browser=e.browserEvent,key=browser?.key||'',pair=wrapPairs[key];
+   if(!pair||snapshot().readOnly||browser?.isComposing||browser?.keyCode===229||e.ctrlKey||e.metaKey||e.altKey||browser?.ctrlKey||browser?.metaKey||browser?.altKey)return;
+   const selections=editor.getSelections();
+   // Let Monaco handle ordinary typing (including mixed cursor/selection input).
+   if(!selections?.length||selections.some(sel=>sel.isEmpty()))return;
+   const spans=selections.map(sel=>({sel,start:model.getOffsetAt(sel.getStartPosition()),end:model.getOffsetAt(sel.getEndPosition())}));
+   const edits=spans.map(({sel})=>({range:sel,text:key+model.getValueInRange(sel)+pair,forceMoveMarkers:true}));
+   e.preventDefault();e.stopPropagation();
+   editor.executeEdits('wrap-selection',edits,()=>spans.map(({sel,start,end})=>{
+    const shift=spans.reduce((sum,other)=>sum+(other.end<=start?key.length+pair.length:0),0);
+    const first=model.getPositionAt(start+shift+key.length),last=model.getPositionAt(end+shift+key.length);
+    const backward=sel.selectionStartLineNumber===sel.endLineNumber&&sel.selectionStartColumn===sel.endColumn;
+    return backward?new monaco.Selection(last.lineNumber,last.column,first.lineNumber,first.column):new monaco.Selection(first.lineNumber,first.column,last.lineNumber,last.column);
+   }));
+  };
   disposables.push(editor.onKeyDown(wrapSelection));
-  disposables.push(model.onDidChangeContent(updateDocument),editor.onDidChangeCursorSelection(position));
+  disposables.push(model.onDidChangeContent(updateDocument),editor.onDidChangeCursorSelection(position),editor.onDidScrollChange(e=>{if(e.scrollTopChanged)scheduleHeadingSync();}));
   if(!demo){try{pruneDrafts(globalThis.localStorage);}catch{}}
-  if(!demo)recovery=createRecoveryController({key:data.draftKey,cloudText:data.content,onState(value){store.set({recovery:value});readOnly();},onRestore(text){editor.executeEdits('restore-draft',[{range:model.getFullModelRange(),text:text.replace(/\r\n/g,'\n'),forceMoveMarkers:true}]);editor.focus();},onNotice:notice,download,canRestore:()=>model.getValue()===initial});
+  // Draft storage is a write-side safety net. A viewer that was never granted write access
+  // (read-only share) must not create local drafts, and must not get a restore path that
+  // would surface edits; only an authorized writer owns draft state.
+  const ensureRecovery=()=>{if(demo||recovery||!authorized)return;recovery=createRecoveryController({key:data.draftKey,cloudText:data.content,onState(value){store.set({recovery:value});readOnly();},onRestore(text){editor.executeEdits('restore-draft',[{range:model.getFullModelRange(),text:text.replace(/\r\n/g,'\n'),forceMoveMarkers:true}]);editor.focus();},onNotice:notice,download,canRestore:()=>model.getValue()===initial});};
+  ensureRecovery();
   if(provider){
-   provider.on('sync',synced=>{if(closed)return;if(synced)initialSynced=true;store.set({initialSynced});readOnly();if(synced){analyze();position();void renderStatus(lastStatus);}});
+   // An empty Y.Text's relative selection resolves to EOF after its first remote insert.
+   // Sync step 2 has already applied that insert; normalize only the initial view, not reconnects.
+   provider.on('sync',synced=>{if(closed)return;if(synced){if(!initialSynced){editor.setPosition({lineNumber:1,column:1});editor.setScrollTop(0);}initialSynced=true;sessionRecovery?.reset();}store.set({initialSynced});readOnly();if(synced){analyze();position();void renderStatus(lastStatus);}});
    provider.on('status',e=>{if(closed)return;store.set({connected:e.status==='connected'});if(e.status!=='connected'&&initialSynced)notice('连接断开，本地修改保留并等待合并');readOnly();void renderStatus(lastStatus);});
-   provider.on('connection-close',e=>{if(closed)return;if(e?.code>=4400&&e.code<4500){authorized=false;lastStatus={...lastStatus,expired:true};recovery.flush();readOnly();store.set({banner:'会话已过期，已切换为只读；修改已保留在本机草稿。可下载当前内容，或从 Cloudreve 重新打开后恢复草稿。',bannerKind:'session'});}});
+   const terminal=event=>{if(event?.code===4403&&(!authorized||lastStatus.blocked)){recovery?.flush();provider.disconnect();sessionRecovery?.stop();readOnly();notice('房间已变为只读或存在冲突，本地修改仍保留，请下载副本后处理');return;}authorized=false;lastStatus={...lastStatus,expired:true};recovery?.flush();provider.disconnect();sessionRecovery?.stop();readOnly();store.set({banner:'会话已过期或权限被拒绝，已切换为只读；修改已保留在本机草稿。请下载副本或从 Cloudreve 重新打开。',bannerKind:'session'});};
+   sessionRecovery=recoverSession({flush:()=>recovery?.flush(),reopen:()=>fetch(appUrl('api/doc/'+encodeURIComponent(sid)),{signal:fetchAbort.signal}),reconnect(next){
+    if(closed)return;
+    if(next.collab?.roomId!==data.collab.roomId||next.collab?.epoch!==data.collab.epoch){notice('恢复房间不匹配，已保留本机草稿');return;}
+    authorized=!!next.canWrite;lastStatus=next.collab.status;data={...data,...next};ensureRecovery();
+    // Never seed or replace the model: protocol state vectors merge into this Y.Doc.
+    provider.connect();readOnly();void renderStatus(lastStatus);
+   },onTerminal:terminal,onTransient(){notice('连接暂时不可用，草稿已保留；正在尝试恢复会话');},onExhausted(){notice('自动恢复次数已用尽，本地正文仍保留；请下载副本或从 Cloudreve 重新打开');}});
+   const recover=()=>{if(closed||lastStatus.expired)return;recovery?.flush();provider.disconnect();void sessionRecovery.recover();};
+   cleanups.push(watchSessionRecovery({provider,recover,terminal,isClosed:()=>closed}));
    provider.awareness.on('change',refreshPeers);provider.awareness.setLocalStateField('user',data.collab.user);lastStatus=data.collab.status;provider.connect();
-   presence=keepSession({ping:()=>fetch('/api/keepalive/'+sid,{method:'POST'}),onLost(){authorized=false;lastStatus={...lastStatus,expired:true};recovery.flush();readOnly();store.set({banner:'会话或文件锁已失效，已切换为只读；修改已保留在本机草稿。可下载当前内容，或从 Cloudreve 重新打开后恢复。',bannerKind:'session'});},onNotice:notice,interval:240000});
+   presence=keepSession({ping:()=>fetch(appUrl('api/keepalive/'+sid),{method:'POST'}),onLost(status){if([401,403,404].includes(status))terminal();else recover();},onNotice:notice,interval:240000});
   }else {initialSynced=true;store.set({initialSynced:true});analyze();position();}
   if(!authorized)store.set({banner:data.lockedByOther?'文件由外部编辑器持锁。当前以只读方式查看共享内容。':'当前 Cloudreve 会话为只读，可以实时查看但不能修改。'});
   store.set({phase:'ready',authorized,status:{...lastStatus}});readOnly();
@@ -87,8 +123,8 @@ export function mountSession({editorHost,previewHost,store}){
  }
  const beforeUnload=e=>{if(allowUnload)return;if(controller.hasUnsaved()){recovery?.flush();e.preventDefault();e.returnValue='';}};
  const pageHide=e=>{if(e.persisted){recovery?.flush();provider?.disconnect();}else destroy();};
- const pageShow=e=>{if(e.persisted&&!closed)provider?.connect();};
+ const pageShow=e=>{if(e.persisted&&!closed){recovery?.flush();void sessionRecovery?.recover();}};
  window.addEventListener('beforeunload',beforeUnload);window.addEventListener('pagehide',pageHide);window.addEventListener('pageshow',pageShow);
- function destroy(){if(closed)return;closed=true;renderToken++;fetchAbort.abort();clearTimeout(timer);presence?.stop();recovery?.destroy();provider?.destroy();binding?.destroy();undo?.destroy();disposables.forEach(d=>d.dispose());cleanups.forEach(fn=>fn());pipeline?.destroy();previewSync?.destroy();features?.destroy();themeCleanup?.();editor?.dispose();model?.dispose();ydoc?.destroy();window.removeEventListener('beforeunload',beforeUnload);window.removeEventListener('pagehide',pageHide);window.removeEventListener('pageshow',pageShow);if(!demo&&sid)try{navigator.sendBeacon('/api/unlock/'+sid);}catch{}if(globalThis.__wopiQA===controller)delete globalThis.__wopiQA;}
+ function destroy(){if(closed)return;closed=true;renderToken++;fetchAbort.abort();clearTimeout(timer);cancelAnimationFrame(headingFrame);presence?.stop();sessionRecovery?.stop();recovery?.destroy();provider?.destroy();binding?.destroy();undo?.destroy();disposables.forEach(d=>d.dispose());cleanups.forEach(fn=>fn());pipeline?.destroy();previewSync?.destroy();features?.destroy();themeCleanup?.();editor?.dispose();model?.dispose();ydoc?.destroy();window.removeEventListener('beforeunload',beforeUnload);window.removeEventListener('pagehide',pageHide);window.removeEventListener('pageshow',pageShow);if(!demo&&sid)try{navigator.sendBeacon(appUrl('api/unlock/'+sid));}catch{}if(globalThis.__wopiQA===controller)delete globalThis.__wopiQA;}
  controller.ready=start().catch(e=>{if(!closed)store.set({phase:'error',banner:e.message});});return controller;
 }

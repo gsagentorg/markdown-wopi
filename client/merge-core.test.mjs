@@ -232,3 +232,13 @@ test('大输入: 3000 行仅改 3 处, 2 秒内完成', () => {
   assert.equal(c.text[2900], 'ours-2900');
   assert.ok(elapsed < 2000, `耗时 ${elapsed}ms 超过 2000ms`);
 });
+
+test('CRLF 与 LF 文档共用同一行级合并，CRLF 的 \r 原样保留', () => {
+  const lf = buildHunks('a\nb\nc', 'A\nb\nc', 'a\nb\nC');
+  const crlf = buildHunks('a\r\nb\r\nc', 'A\r\nb\r\nc', 'a\r\nb\r\nC');
+  assert.deepStrictEqual(lf, { merged: ['A', 'b', 'C'], hunks: [] });
+  assert.deepStrictEqual(crlf, { merged: ['A\r', 'b\r', 'C'], hunks: [] });
+  assert.equal(asText(crlf.merged), 'A\r\nb\r\nC');
+  const same = applyChoices('a\r\nb\r\nc', 'a\r\nb\r\nOURS', 'a\r\nb\r\nTHEIRS', [{ id: 0, pick: 'theirs' }]);
+  assert.deepStrictEqual(same, { text: ['a\r', 'b\r', 'THEIRS'], pending: 0 });
+});
