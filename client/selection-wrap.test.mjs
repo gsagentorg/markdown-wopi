@@ -19,7 +19,10 @@ const monaco={Selection};
 
 function makeModel(text){
  const model={
-  text,
+  text,handlers:[],
+  onDidChangeContent(fn){model.handlers.push(fn);return {dispose(){const at=model.handlers.indexOf(fn);if(at>=0)model.handlers.splice(at,1);}};},
+  setText(next){model.text=next;for(const fn of [...model.handlers])fn({});},
+  getValue(){return model.text;},
   getValueLength(){return model.text.length;},
   getOffsetAt(p){const lines=model.text.split('\n');let n=0;for(let i=0;i<p.lineNumber-1;i++)n+=lines[i].length+1;return n+p.column-1;},
   getPositionAt(offset){const clamped=Math.max(0,Math.min(offset,model.text.length)),lines=model.text.slice(0,clamped).split('\n');return {lineNumber:lines.length,column:lines.at(-1).length+1};},
@@ -29,13 +32,15 @@ function makeModel(text){
 }
 function makeEditor(model){
  const editor={
-  selections:[],setCalls:0,editCalls:0,onEdits:null,
+  selections:[],setCalls:0,editCalls:0,onEdits:null,keyDownHandlers:[],keyUpHandlers:[],
+  onKeyDown(fn){editor.keyDownHandlers.push(fn);return {dispose(){const at=editor.keyDownHandlers.indexOf(fn);if(at>=0)editor.keyDownHandlers.splice(at,1);}};},
+  onKeyUp(fn){editor.keyUpHandlers.push(fn);return {dispose(){const at=editor.keyUpHandlers.indexOf(fn);if(at>=0)editor.keyUpHandlers.splice(at,1);}};},
   getSelections(){return editor.selections;},
   setSelections(selections){editor.setCalls++;editor.selections=selections;},
   executeEdits(_id,edits,endCursorState){
    editor.editCalls++;
    const changes=edits.map(edit=>({start:model.getOffsetAt(edit.range.getStartPosition()),end:model.getOffsetAt(edit.range.getEndPosition()),text:edit.text})).sort((a,b)=>b.start-a.start);
-   for(const change of changes)model.text=model.text.slice(0,change.start)+change.text+model.text.slice(change.end);
+   for(const change of changes)model.setText(model.text.slice(0,change.start)+change.text+model.text.slice(change.end));
    editor.onEdits?.();
    editor.selections=endCursorState([]);
   }
@@ -54,8 +59,8 @@ function makeUndoManager(model,content){
   emit(name,event){for(const fn of [...(listeners.get(name)||[])])fn(event);},
   stopCapturing(){um.captures++;},
   addItem(){const item={meta:new Map()};um.undoStack.push(item);um.emit('stack-item-added',{stackItem:item,type:'undo'});return item;},
-  undo(){const item=um.undoStack.pop();if(!item)return null;const text=content?.undo();if(text!=null)model.text=text;um.redoStack.push({meta:new Map()});return item;},
-  redo(){const item=um.redoStack.pop();if(!item)return null;const text=content?.redo();if(text!=null)model.text=text;um.undoStack.push({meta:new Map()});return item;}
+  undo(){const item=um.undoStack.pop();if(!item)return null;const text=content?.undo();if(text!=null)model.setText(text);um.redoStack.push({meta:new Map()});return item;},
+  redo(){const item=um.redoStack.pop();if(!item)return null;const text=content?.redo();if(text!=null)model.setText(text);um.undoStack.push({meta:new Map()});return item;}
  };
  return um;
 }
@@ -70,8 +75,10 @@ function harness(text,ranges,{readOnly=false,trackContent=true}={}){
  editor.selections=(ranges||[[1,1,text.split('\n').length,text.split('\n').at(-1).length+1]]).map(range=>new Selection(...range));
  return {
   model,editor,undoManager,history,wrap,
-  press(key,browser={}){const e=event({key,...browser});wrap.handleKeyDown(e);return e;},
+  press(key,browser={}){const e=event({key,...browser});for(const fn of editor.keyDownHandlers)fn(e);wrap.handleKeyDown(e);return e;},
   beforeInput(data,extra={}){const e=event();Object.assign(e,{inputType:'insertText',data,...extra});wrap.handleBeforeInput(e);return e;},
+  input(data,extra={}){const e=event();Object.assign(e,{data,...extra});wrap.handleInput(e);return e;},
+  keyUp(key,browser={}){const e=event({key,...browser});wrap.handleKeyUp(e);for(const fn of editor.keyUpHandlers)fn(e);return e;},
   get text(){return model.text;},
   get selections(){return editor.selections;},
   selected(){return editor.selections.map(sel=>model.getValueInRange(sel));},
@@ -109,7 +116,7 @@ test('existing emphasis wrapping remains available',()=>{
 test('IME keydown defers the wrap until beforeinput confirms the literal delimiter',()=>{
  const h=harness('word');
  const down=h.press('*',{keyCode:229});
- assert.equal(down.prevented,false);assert.equal(down.stopped,false);assert.equal(h.text,'word');assert.equal(h.wrap.deferred,'*');
+ assert.equal(down.prevented,false);assert.equal(down.stopped,false);assert.equal(h.text,'word');assert.equal(h.wrap.deferred?.key,'*');
  const input=h.beforeInput('*');
  assert.equal(input.prevented,true);assert.equal(h.text,'*word*');assert.deepEqual(h.selected(),['word']);assert.equal(h.wrap.deferred,null);
 });
@@ -157,6 +164,41 @@ test('a changed document length makes a stale snapshot inapplicable',()=>{
  const h=harness('word',undefined,{trackContent:false});h.press('$');h.model.text='word and a remote paragraph';
  assert.equal(h.history.undo(),false);assert.equal(h.editor.setCalls,0);
 });
+test('an input-only IME path wraps the literal character it inserted',()=>{
+ const h=harness('word');
+ h.press('$',{keyCode:229});
+ h.model.setText('$');
+ h.editor.selections=[new Selection(1,2,1,2)];
+ h.input('$');
+ assert.equal(h.text,'$word$');assert.deepEqual(h.selected(),['word']);assert.deepEqual(h.fields(),[[1,2,1,6]]);
+ assert.equal(h.undoManager.captures,1);
+});
+test('input of a different IME character is left alone',()=>{
+ const h=harness('word');h.press('$',{keyCode:229});h.model.setText('＊');
+ h.input('＊');
+ assert.equal(h.text,'＊');assert.equal(h.editor.editCalls,0);assert.equal(h.wrap.deferred,null);
+});
+test('content transition restores a wrap selection when undo runs outside the history',()=>{
+ const h=harness('word');h.press('$');assert.equal(h.text,'$word$');
+ h.press('z',{ctrlKey:true});
+ h.editor.selections=[new Selection(1,5,1,5)];
+ h.model.setText('word');
+ assert.deepEqual(h.selected(),['word']);assert.deepEqual(h.fields(),[[1,1,1,5]]);
+});
+test('the content fallback ignores transitions without a recent undo shortcut',()=>{
+ const h=harness('word');h.press('$');
+ h.editor.selections=[new Selection(1,5,1,5)];h.model.setText('word');
+ assert.equal(h.editor.setCalls,0);assert.equal(h.text,'word');
+});
+test('a remote edit during the undo window is not mistaken for an undo',()=>{
+ const h=harness('word');h.press('$');h.press('z',{ctrlKey:true});
+ h.editor.selections=[new Selection(1,5,1,5)];h.model.setText('unrelated remote text');
+ assert.equal(h.editor.setCalls,0);
+});
+test('a normal wrap requests its own undo step',()=>{
+ const h=harness('word');h.press('$');
+ assert.equal(h.undoManager.captures,2);
+});
 test('a wrap above the caret restores offsets after the inserted delimiters',()=>{
  const h=harness('one two',[[1,1,1,4]]);h.press('_');assert.equal(h.text,'_one_ two');h.model.text='one two';
  h.history.undo();assert.deepEqual(h.selected(),['one']);assert.deepEqual(h.fields(),[[1,1,1,4]]);
@@ -172,6 +214,7 @@ test('session wires both fixes into the editor commands and DOM listeners',()=>{
  assert.ok(sessionSource.includes('createSelectionHistory({editor,model,monaco,undoManager:undo})'));
  assert.ok(sessionSource.includes('()=>selectionHistory.undo()')&&sessionSource.includes('()=>selectionHistory.redo()'));
  assert.ok(sessionSource.includes('createWrapController({editor,model,monaco,isReadOnly:'));
- assert.ok(sessionSource.includes("'beforeinput',onBeforeInput,true")&&sessionSource.includes("'compositionstart',cancelWrap,true"));
+ assert.ok(sessionSource.includes("'beforeinput',onBeforeInput,true")&&sessionSource.includes("'input',onInput"));
+ assert.ok(sessionSource.includes('handleCompositionStart')&&sessionSource.includes('handleCompositionEnd'));
  assert.ok(sessionSource.includes('selectionHistory?.destroy();undo?.destroy();'));
 });

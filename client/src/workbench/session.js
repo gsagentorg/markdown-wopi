@@ -61,9 +61,12 @@ export function mountSession({editorHost,previewHost,store}){
   // key a composition owns is left to the IME. beforeinput confirms what keydown could not.
   const wrap=createWrapController({editor,model,monaco,isReadOnly:()=>!!snapshot().readOnly,history:selectionHistory});
   disposables.push(editor.onKeyDown(wrap.handleKeyDown));
-  const wrapNode=editor.getDomNode(),onBeforeInput=e=>wrap.handleBeforeInput(e),cancelWrap=()=>wrap.cancel();
-  wrapNode.addEventListener('beforeinput',onBeforeInput,true);wrapNode.addEventListener('compositionstart',cancelWrap,true);wrapNode.addEventListener('focusout',cancelWrap,true);
-  cleanups.push(()=>{wrapNode.removeEventListener('beforeinput',onBeforeInput,true);wrapNode.removeEventListener('compositionstart',cancelWrap,true);wrapNode.removeEventListener('focusout',cancelWrap,true);});
+  // beforeinput sees the literal insertion when the browser reports it; some WebKit/IME
+  // combinations only fire input, so that path wraps the character the IME inserted instead.
+  const wrapNode=editor.getDomNode(),onBeforeInput=e=>wrap.handleBeforeInput(e),onInput=e=>wrap.handleInput(e),onWrapKeyUp=e=>wrap.handleKeyUp(e),onCompositionStart=()=>wrap.handleCompositionStart(),onCompositionEnd=()=>wrap.handleCompositionEnd(),onWrapFocusOut=()=>wrap.cancel();
+  wrapNode.addEventListener('beforeinput',onBeforeInput,true);wrapNode.addEventListener('input',onInput);wrapNode.addEventListener('compositionstart',onCompositionStart,true);wrapNode.addEventListener('compositionend',onCompositionEnd,true);wrapNode.addEventListener('focusout',onWrapFocusOut,true);
+  disposables.push(editor.onKeyUp(onWrapKeyUp));
+  cleanups.push(()=>{wrapNode.removeEventListener('beforeinput',onBeforeInput,true);wrapNode.removeEventListener('input',onInput);wrapNode.removeEventListener('compositionstart',onCompositionStart,true);wrapNode.removeEventListener('compositionend',onCompositionEnd,true);wrapNode.removeEventListener('focusout',onWrapFocusOut,true);});
   disposables.push(model.onDidChangeContent(updateDocument),editor.onDidChangeCursorSelection(position),editor.onDidScrollChange(e=>{if(e.scrollTopChanged)scheduleHeadingSync();}));
   if(!demo){try{pruneDrafts(globalThis.localStorage);}catch{}}
   // Draft storage is a write-side safety net. A viewer that was never granted write access

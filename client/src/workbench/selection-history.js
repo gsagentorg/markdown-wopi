@@ -2,9 +2,13 @@
 // auto-wrap used to leave the caret at the end of the restored text (issue #8). A wrap records
 // the selection before and after its edits on the stack item it produced; undo/redo replay that
 // snapshot. Items a user typed without a wrap carry no snapshot and keep Monaco/Yjs defaults.
-// A snapshot is only replayed when the document length still matches, so a remote or external
-// edit that changed the text cannot move the selection to stale offsets.
+//
+// Two guards keep this safe around foreign changes: a snapshot is replayed only when the
+// document length still matches, and the content-transition fallback only runs inside the short
+// window after an undo/redo shortcut, so remote or external edits never move the caret.
 const SNAPSHOT='markdown-wopi/selection-snapshot';
+const WATCH_WINDOW_MS=2000;
+const MAX_RECORDS=5;
 
 export function collectSelection(editor,model){
  const selections=editor.getSelections();
@@ -21,13 +25,20 @@ export function selectionFromSnapshot(snapshot,model,monaco){
 }
 
 export function createSelectionHistory({editor,model,monaco,undoManager}){
- let pending=null;
- const onAdded=({stackItem})=>{
-  if(!pending)return;
-  stackItem.meta.set(SNAPSHOT,{before:pending.before,beforeLength:pending.beforeLength,after:null,afterLength:null});
+ let pending=null,lastText=model.getValue(),armedUntil=0;
+ const records=[];
+ const entryOf=()=>({before:pending.before,beforeLength:pending.beforeText.length,after:null,afterLength:null,beforeText:pending.beforeText,afterText:null});
+ // A merged transaction (see begin({boundary:false})) updates an existing stack item instead of
+ // adding one, so the snapshot is attached from stack-item-updated in that case.
+ const attach=stackItem=>{
+  if(!pending||!stackItem||stackItem.meta.has(SNAPSHOT))return;
+  stackItem.meta.set(SNAPSHOT,entryOf());
   pending.item=stackItem;
  };
+ const onAdded=({stackItem})=>attach(stackItem);
+ const onUpdated=({stackItem})=>attach(stackItem);
  undoManager.on('stack-item-added',onAdded);
+ undoManager.on('stack-item-updated',onUpdated);
  const restore=(entry,phase,length)=>{
   const snapshot=entry?.[phase];
   if(!snapshot||entry[phase+'Length']!==length)return false;
@@ -40,17 +51,42 @@ export function createSelectionHistory({editor,model,monaco,undoManager}){
   const target=stack.at(-1);
   if(target&&target!==item&&!target.meta.has(SNAPSHOT))target.meta.set(SNAPSHOT,entry);
  };
+ // Fallback for undos performed outside this module (Monaco's own command, a lost snapshot):
+ // replay a recorded transition only right after an undo/redo shortcut was pressed.
+ const onContentChange=()=>{
+  const text=model.getValue(),previous=lastText;
+  lastText=text;
+  if(Date.now()>armedUntil)return;
+  for(const record of records){
+   if(previous===record.afterText&&text===record.beforeText){editor.setSelections(selectionFromSnapshot(record.before,model,monaco));return;}
+   if(previous===record.beforeText&&text===record.afterText){editor.setSelections(selectionFromSnapshot(record.after,model,monaco));return;}
+  }
+ };
+ const contentSubscription=model.onDidChangeContent(onContentChange);
+ const onKeyDown=event=>{
+  const browser=event.browserEvent,key=(browser?.key||'').toLowerCase();
+  if((browser?.ctrlKey||browser?.metaKey)&&(key==='z'||key==='y'))armedUntil=Date.now()+WATCH_WINDOW_MS;
+ };
+ const keySubscription=editor.onKeyDown(onKeyDown);
  return {
-  begin(){
-   const before=collectSelection(editor,model);
-   pending=before?{before,beforeLength:model.getValueLength(),item:null}:null;
-   undoManager.stopCapturing();
+  begin(options={}){
+   const before=options.before||collectSelection(editor,model);
+   const beforeText=options.text??model.getValue();
+   pending=before?{before,beforeText,item:null}:null;
+   // A new wrap gets its own undo step; a salvage of an IME literal insertion must merge into
+   // the insertion's stack item so one undo restores the text from before that insertion.
+   if(pending&&options.boundary!==false)undoManager.stopCapturing();
    return !!pending;
   },
   commit(){
    if(!pending)return;
    const entry=pending.item?.meta.get(SNAPSHOT);
-   if(entry){entry.after=collectSelection(editor,model);entry.afterLength=model.getValueLength();}
+   const after=collectSelection(editor,model),afterText=model.getValue();
+   if(entry){entry.after=after;entry.afterLength=afterText.length;entry.afterText=afterText;}
+   if(after){
+    records.push({before:pending.before,after,beforeText:pending.beforeText,afterText});
+    if(records.length>MAX_RECORDS)records.shift();
+   }
    pending=null;
    undoManager.stopCapturing();
   },
@@ -68,6 +104,11 @@ export function createSelectionHistory({editor,model,monaco,undoManager}){
    transfer(entry,undoManager.undoStack,item);
    return restore(entry,'after',model.getValueLength());
   },
-  destroy(){undoManager.off('stack-item-added',onAdded);}
+  destroy(){
+   undoManager.off('stack-item-added',onAdded);
+   undoManager.off('stack-item-updated',onUpdated);
+   contentSubscription?.dispose?.();
+   keySubscription?.dispose?.();
+  }
  };
 }

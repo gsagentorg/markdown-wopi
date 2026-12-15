@@ -1,6 +1,6 @@
-// Auto-wrap a non-empty selection with its delimiter (`*`, `_`, `~`, `$`).
-// Kept out of session.js so the key/composition policy can be exercised without a browser.
-// The controller only reads the events and the editor/model/monaco it is given.
+// Auto-wrap a non-empty selection with its delimiter (`*`, `_`, `~`, `$`). Kept out of
+// session.js so the key/composition policy can be exercised without a browser. The controller
+// only reads the events and the editor/model/monaco it is given.
 export const wrapPairs={'*':'*','_':'_','~':'~','$':'$'};
 
 const isModified=(event,browser)=>!!(event.ctrlKey||event.metaKey||event.altKey||browser?.ctrlKey||browser?.metaKey||browser?.altKey);
@@ -19,8 +19,34 @@ export function wrapRanges(editor,model,monaco,selections,key,pair){
  }));
 }
 
+const spansOf=(model,selections)=>selections.map(sel=>{
+ const start=model.getOffsetAt(sel.getStartPosition()),end=model.getOffsetAt(sel.getEndPosition());
+ return {start,end,text:model.getValueInRange(sel),backward:isBackward(sel),anchor:isBackward(sel)?end:start,head:isBackward(sel)?start:end};
+});
+
+// Some IME/browser combinations never fire beforeinput for a key they pass through (notably
+// WebKit), but they do insert the literal character and fire input. Undo that single insertion
+// and wrap the text it replaced, so the visible result and the undo history match the normal path.
+function wrapInserted(editor,model,monaco,spans,key,before,history){
+ let expected=before;
+ for(const span of [...spans].sort((a,b)=>b.start-a.start))expected=expected.slice(0,span.start)+key+expected.slice(span.end);
+ if(model.getValue()!==expected)return false;
+ const shiftOf=span=>spans.reduce((sum,other)=>sum+(other.end<=span.start?1-(other.end-other.start):0),0);
+ const edits=spans.map(span=>{
+  const pos=span.start+shiftOf(span),from=model.getPositionAt(pos),to=model.getPositionAt(pos+1);
+  return {range:new monaco.Selection(from.lineNumber,from.column,to.lineNumber,to.column),text:key+span.text+key,forceMoveMarkers:true};
+ });
+ history?.begin({before:spans.map(s=>({anchor:s.anchor,head:s.head})),text:before,boundary:false});
+ editor.executeEdits('wrap-selection',edits,()=>spans.map(span=>{
+  const pos=span.start+shiftOf(span)+1,first=model.getPositionAt(pos),last=model.getPositionAt(pos+span.text.length);
+  return span.backward?new monaco.Selection(last.lineNumber,last.column,first.lineNumber,first.column):new monaco.Selection(first.lineNumber,first.column,last.lineNumber,last.column);
+ }));
+ history?.commit();
+ return true;
+}
+
 export function createWrapController({editor,model,monaco,isReadOnly=()=>false,history}){
- let deferred=null;
+ let deferred=null,composing=false;
  const fullSelection=()=>{const selections=editor.getSelections();return selections?.length&&!selections.some(sel=>sel.isEmpty())?selections:null;};
  function wrap(key,selections){
   history?.begin();
@@ -31,23 +57,39 @@ export function createWrapController({editor,model,monaco,isReadOnly=()=>false,h
   const browser=event.browserEvent,key=browser?.key||'';
   deferred=null;
   if(!Object.hasOwn(wrapPairs,key)||isReadOnly()||isModified(event,browser))return;
-  // A composition owns every keystroke it sees: never steal candidates or committed text.
-  if(browser.isComposing||browser.key==='Process'||browser.key==='Unidentified')return;
+  // A live composition owns every keystroke: compositionstart/compositionend track it even when
+  // a browser's KeyboardEvent.isComposing is unreliable.
+  if(composing||browser.key==='Process'||browser.key==='Unidentified')return;
   const selections=fullSelection();if(!selections)return;
-  // keyCode 229 means "the IME handled this key", not which character it produced. The key
-  // value alone is therefore no proof that a literal delimiter is about to be inserted:
-  // defer to beforeinput, which reports the real insertion, and wrap only if it inserts
-  // exactly this delimiter. Otherwise the IME's own text is left completely alone.
-  if(browser.keyCode===229){deferred=key;return;}
+  // keyCode 229 means "the IME handled this key", not which character it produced. Defer it and
+  // let beforeinput (or the resulting input event) prove that the literal delimiter was inserted.
+  if(browser.keyCode===229){
+   deferred={key,spans:spansOf(model,selections),before:model.getValue()};
+   return;
+  }
+  if(browser.isComposing)return;
   event.preventDefault();event.stopPropagation();
   wrap(key,selections);
  }
  function handleBeforeInput(event){
-  const key=deferred;deferred=null;
-  if(!key||event.isComposing||event.inputType!=='insertText'||event.data!==key||isReadOnly())return;
+  const pending=deferred;deferred=null;
+  if(!pending||event.isComposing||event.inputType!=='insertText'||event.data!==pending.key||isReadOnly())return;
   const selections=fullSelection();if(!selections)return;
   event.preventDefault();
-  wrap(key,selections);
+  wrap(pending.key,selections);
  }
- return {handleKeyDown,handleBeforeInput,cancel(){deferred=null;},get deferred(){return deferred;}};
+ function handleInput(event){
+  const pending=deferred;if(!pending||composing)return;
+  if(event.isComposing||event.data!==pending.key){deferred=null;return;}
+  deferred=null;
+  if(isReadOnly())return;
+  wrapInserted(editor,model,monaco,pending.spans,pending.key,pending.before,history);
+ }
+ function handleKeyUp(event){
+  // No beforeinput/input followed: nothing was inserted, drop the deferred wrap.
+  if(deferred&&event.browserEvent?.key===deferred.key)deferred=null;
+ }
+ function handleCompositionStart(){composing=true;deferred=null;}
+ function handleCompositionEnd(){composing=false;}
+ return {handleKeyDown,handleBeforeInput,handleInput,handleKeyUp,handleCompositionStart,handleCompositionEnd,cancel(){deferred=null;},get deferred(){return deferred;}};
 }
