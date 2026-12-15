@@ -79,6 +79,8 @@ function harness(text,ranges,{readOnly=false,trackContent=true}={}){
   beforeInput(data,extra={}){const e=event();Object.assign(e,{inputType:'insertText',data,...extra});wrap.handleBeforeInput(e);return e;},
   input(data,extra={}){const e=event();Object.assign(e,{data,...extra});wrap.handleInput(e);return e;},
   keyUp(key,browser={}){const e=event({key,...browser});wrap.handleKeyUp(e);for(const fn of editor.keyUpHandlers)fn(e);return e;},
+  compositionStart(){wrap.handleCompositionStart();},
+  compositionEnd(){wrap.handleCompositionEnd();},
   get text(){return model.text;},
   get selections(){return editor.selections;},
   selected(){return editor.selections.map(sel=>model.getValueInRange(sel));},
@@ -163,6 +165,23 @@ test('ordinary typing undo and redo keep the default selection behaviour',()=>{
 test('a changed document length makes a stale snapshot inapplicable',()=>{
  const h=harness('word',undefined,{trackContent:false});h.press('$');h.model.text='word and a remote paragraph';
  assert.equal(h.history.undo(),false);assert.equal(h.editor.setCalls,0);
+});
+test('a composition that only commits the literal delimiter is wrapped',()=>{
+ const h=harness('word');
+ h.press('$',{keyCode:229});
+ h.compositionStart();
+ h.model.setText('$');
+ h.editor.selections=[new Selection(1,2,1,2)];
+ h.compositionEnd();
+ assert.equal(h.text,'$word$');assert.deepEqual(h.selected(),['word']);
+});
+test('a composition that commits other text is never wrapped',()=>{
+ const h=harness('word');
+ h.press('$',{keyCode:229});
+ h.compositionStart();
+ h.model.setText('＊');
+ h.compositionEnd();
+ assert.equal(h.text,'＊');assert.equal(h.editor.editCalls,0);
 });
 test('an input-only IME path wraps the literal character it inserted',()=>{
  const h=harness('word');

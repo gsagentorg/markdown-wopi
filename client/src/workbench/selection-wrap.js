@@ -78,18 +78,23 @@ export function createWrapController({editor,model,monaco,isReadOnly=()=>false,h
   event.preventDefault();
   wrap(pending.key,selections);
  }
+ function salvage(pending){
+  if(!pending||isReadOnly())return false;
+  return wrapInserted(editor,model,monaco,pending.spans,pending.key,pending.before,history);
+ }
  function handleInput(event){
   const pending=deferred;if(!pending||composing)return;
   if(event.isComposing||event.data!==pending.key){deferred=null;return;}
   deferred=null;
-  if(isReadOnly())return;
-  wrapInserted(editor,model,monaco,pending.spans,pending.key,pending.before,history);
+  salvage(pending);
  }
  function handleKeyUp(event){
   // No beforeinput/input followed: nothing was inserted, drop the deferred wrap.
   if(deferred&&event.browserEvent?.key===deferred.key)deferred=null;
  }
- function handleCompositionStart(){composing=true;deferred=null;}
- function handleCompositionEnd(){composing=false;}
+ function handleCompositionStart(){composing=true;}
+ // Some IMEs open a composition just to commit the literal delimiter. If that is exactly what
+ // landed in the document, wrap it; any other composition text fails the exact-text check.
+ function handleCompositionEnd(){composing=false;const pending=deferred;deferred=null;if(pending)salvage(pending);}
  return {handleKeyDown,handleBeforeInput,handleInput,handleKeyUp,handleCompositionStart,handleCompositionEnd,cancel(){deferred=null;},get deferred(){return deferred;}};
 }
