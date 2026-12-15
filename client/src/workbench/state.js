@@ -1,3 +1,11 @@
+export const DISCONNECT_NOTICE='连接断开，本地修改保留并等待合并';
+// The footer notice is a single slot shared by unrelated transient messages. A reconnect may
+// clear the disconnect warning only while that exact message is still the visible one; any message
+// another flow set in the meantime must survive.
+export function disconnectNoticeClearance(s){
+ if(!s.connected||!s.synced||s.notice!==DISCONNECT_NOTICE)return null;
+ return {notice:''};
+}
 export function createStore(initial={}) {
   let value=Object.freeze({...initial});const listeners=new Set();
   return {getSnapshot:()=>value,subscribe(fn){listeners.add(fn);return()=>listeners.delete(fn);},set(patch){const next=typeof patch==='function'?patch(value):patch;if(Object.entries(next).every(([k,v])=>Object.is(value[k],v)))return;value=Object.freeze({...value,...next});for(const fn of [...listeners])fn();}};
