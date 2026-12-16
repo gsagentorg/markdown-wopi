@@ -67,25 +67,37 @@ export function createWrapController({editor,model,monaco,isReadOnly=()=>false,h
    deferred={key,spans:spansOf(model,selections),before:model.getValue()};
    return;
   }
-  if(browser.isComposing)return;
   event.preventDefault();event.stopPropagation();
   wrap(key,selections);
  }
  function handleBeforeInput(event){
-  const pending=deferred;deferred=null;
-  if(!pending||event.isComposing||event.inputType!=='insertText'||event.data!==pending.key||isReadOnly())return;
+  const data=event.data,isDelimiter=typeof data==='string'&&data.length===1&&Object.hasOwn(wrapPairs,data);
+  let pending=deferred;
+  // Capture the selection even if keydown could not name the key (e.g. key 'Unidentified' with
+  // an IME active), as long as the character being inserted is one of our delimiters.
+  if(!pending&&isDelimiter){
+   const selections=fullSelection();
+   if(selections&&!isReadOnly())pending=deferred={key:data,spans:spansOf(model,selections),before:model.getValue()};
+  }
+  if(!pending)return;
+  if(data!==pending.key){deferred=null;return;}
+  if(event.inputType&&!event.inputType.startsWith('insert'))return;
+  // A composition-owned keystroke (or an event flagged isComposing) is not proven yet: keep the
+  // pending wrap and let the input/compositionend path decide from the text that actually lands.
+  if(event.isComposing||composing||isReadOnly())return;
   const selections=fullSelection();if(!selections)return;
-  event.preventDefault();
+  event.preventDefault();deferred=null;
   wrap(pending.key,selections);
  }
  function salvage(pending){
   if(!pending||isReadOnly())return false;
   return wrapInserted(editor,model,monaco,pending.spans,pending.key,pending.before,history);
  }
- function handleInput(event){
-  const pending=deferred;if(!pending||composing)return;
-  if(event.isComposing||event.data!==pending.key){deferred=null;return;}
-  deferred=null;
+ function handleInput(){
+  const pending=deferred;deferred=null;
+  if(!pending)return;
+  // Only the exact intended text change wraps; IME candidates, full-width punctuation and every
+  // other edit fail wrapInserted's exact-text check and are left untouched.
   salvage(pending);
  }
  function handleKeyUp(event){

@@ -103,8 +103,9 @@ test('all selections wrap atomically, retaining reverse direction and primary or
  assert.deepEqual(h.fields(),[[2,6,1,15],[1,3,1,6]]);assert.equal(h.editor.editCalls,2);
 });
 test('read-only, active composition and modified keys do not wrap',()=>{
- for(const [opts,browser] of [[{readOnly:true},{}],[{},{ctrlKey:true}],[{},{metaKey:true}],[{},{altKey:true}],[{},{isComposing:true}],[{},{keyCode:229,key:'Process'}]]) assert.equal(harness('formula',undefined,opts).press('$',browser).prevented,false);
+ for(const [opts,browser] of [[{readOnly:true},{}],[{},{ctrlKey:true}],[{},{metaKey:true}],[{},{altKey:true}],[{},{keyCode:229,key:'Process'}]]) assert.equal(harness('formula',undefined,opts).press('$',browser).prevented,false);
  const h=harness('formula',undefined,{readOnly:true});h.press('$');assert.equal(h.text,'formula');assert.equal(h.editor.editCalls,0);
+ const active=harness('formula');active.compositionStart();assert.equal(active.press('$').prevented,false);assert.equal(active.text,'formula');assert.equal(active.editor.editCalls,0);
 });
 test('empty selections and mixed cursors leave default typing untouched',()=>{
  for(const ranges of [[[1,3,1,3]],[[1,1,1,4],[1,6,1,6]]]){const h=harness('formula',ranges);assert.equal(h.press('$').prevented,false);assert.equal(h.text,'formula');assert.equal(h.editor.editCalls,0);}
@@ -130,9 +131,26 @@ test('composition text is never swallowed, even when its data equals the delimit
  const h2=harness('word');h2.press('*',{keyCode:229});const fullWidth=h2.beforeInput('＊');assert.equal(fullWidth.prevented,false);assert.equal(h2.text,'word');
  const h3=harness('word');h3.press('*',{keyCode:229});const candidate=h3.beforeInput('你',{inputType:'insertCompositionText'});assert.equal(candidate.prevented,false);assert.equal(h3.text,'word');
 });
-test('a pending IME wrap is cancelled by compositionstart or another key',()=>{
- const h=harness('word');h.press('$',{keyCode:229});h.wrap.cancel();assert.equal(h.beforeInput('$').prevented,false);assert.equal(h.text,'word');
- const g=harness('word');g.press('$',{keyCode:229});g.press('x');assert.equal(g.beforeInput('$').prevented,false);assert.equal(g.text,'word');
+test('a delimiter inserted over a selection wraps even when keydown could not name the key',()=>{
+ const h=harness('word');
+ h.press('Process',{keyCode:229});
+ assert.equal(h.wrap.deferred,null);
+ const e=h.beforeInput('$');
+ assert.equal(e.prevented,true);assert.equal(h.text,'$word$');assert.deepEqual(h.selected(),['word']);
+});
+test('a composition-flagged beforeinput keeps the pending wrap for the input path',()=>{
+ const h=harness('word');
+ h.press('$',{keyCode:229});
+ const e=h.beforeInput('$',{isComposing:true});
+ assert.equal(e.prevented,false);assert.equal(h.text,'word');assert.equal(h.wrap.deferred?.key,'$');
+ h.model.setText('$');h.editor.selections=[new Selection(1,2,1,2)];
+ h.input('$',{isComposing:true});
+ assert.equal(h.text,'$word$');assert.deepEqual(h.selected(),['word']);
+});
+test('compositionstart keeps a pending wrap and compositionend drops it when nothing landed',()=>{
+ const h=harness('word');
+ h.press('$',{keyCode:229});h.compositionStart();assert.equal(h.wrap.deferred?.key,'$');
+ h.compositionEnd();assert.equal(h.wrap.deferred,null);assert.equal(h.text,'word');assert.equal(h.editor.editCalls,0);
 });
 
 // #8: undo/redo restore the selection recorded by the wrap, not just the text.
