@@ -25,18 +25,50 @@ export function selectionFromSnapshot(snapshot,model,monaco){
 }
 
 export function createSelectionHistory({editor,model,monaco,undoManager}){
- let pending=null,lastText=model.getValue(),armedUntil=0;
+ let pending=null,lastText=model.getValue(),armedUntil=0,restoring=false,captured=null;
  const records=[];
- const entryOf=()=>({before:pending.before,beforeLength:pending.beforeText.length,after:null,afterLength:null,beforeText:pending.beforeText,afterText:null});
- // A merged transaction (see begin({boundary:false})) updates an existing stack item instead of
- // adding one, so the snapshot is attached from stack-item-updated in that case.
- const attach=stackItem=>{
-  if(!pending||!stackItem||stackItem.meta.has(SNAPSHOT))return;
-  stackItem.meta.set(SNAPSHOT,entryOf());
-  pending.item=stackItem;
- };
+ const entryFor=(before,beforeText)=>({before,beforeLength:beforeText.length,after:null,afterLength:null,beforeText,afterText:null});
  const onAdded=({stackItem})=>attach(stackItem);
- const onUpdated=({stackItem})=>attach(stackItem);
+ const onUpdated=({stackItem})=>{
+  if(pending){attach(stackItem);return;}
+  const entry=stackItem.meta.get(SNAPSHOT);
+  if(entry)scheduleAfter(stackItem,true);
+ };
+ // A monotonic editing step's selection after the change settles is only known once the key/input
+ // handler that produced it has returned, so it is recorded in a microtask.
+ const scheduleAfter=(stackItem,refresh=false)=>{
+  queueMicrotask(()=>{
+   if(restoring)return;
+   const entry=stackItem.meta.get(SNAPSHOT);
+   if(!entry||(!refresh&&entry.after))return;
+   entry.after=collectSelection(editor,model);
+   entry.afterText=model.getValue();
+   entry.afterLength=entry.afterText.length;
+  });
+ };
+ // Every tracked edit gets a snapshot, not only auto-wraps: before is the selection/text just
+ // before the model change that produced the stack item. Remote transactions have no tracked
+ // stack item, so their capture is simply replaced by the next local edit's.
+ const onWillChange=()=>{
+  if(restoring)return;
+  captured={selection:collectSelection(editor,model),text:model.getValue()};
+ };
+ const attach=stackItem=>{
+  if(!pending){
+   if(captured){
+    const entry=entryFor(captured.selection,captured.text);
+    if(!stackItem.meta.has(SNAPSHOT)){stackItem.meta.set(SNAPSHOT,entry);scheduleAfter(stackItem);}
+   }
+   captured=null;
+   return;
+  }
+  if(!stackItem.meta.has(SNAPSHOT)){
+   stackItem.meta.set(SNAPSHOT,entryFor(pending.before,pending.beforeText));
+   pending.item=stackItem;
+   scheduleAfter(stackItem);
+  }
+  captured=null;
+ };
  undoManager.on('stack-item-added',onAdded);
  undoManager.on('stack-item-updated',onUpdated);
  const restore=(entry,phase,length)=>{
@@ -51,8 +83,8 @@ export function createSelectionHistory({editor,model,monaco,undoManager}){
   const target=stack.at(-1);
   if(target&&target!==item&&!target.meta.has(SNAPSHOT))target.meta.set(SNAPSHOT,entry);
  };
- // Fallback for undos performed outside this module (Monaco's own command, a lost snapshot):
- // replay a recorded transition only right after an undo/redo shortcut was pressed.
+ // Fallback for undos performed outside this module: replay a recorded wrap transition only
+ // right after an undo/redo shortcut was pressed.
  const onContentChange=()=>{
   const text=model.getValue(),previous=lastText;
   lastText=text;
@@ -63,6 +95,7 @@ export function createSelectionHistory({editor,model,monaco,undoManager}){
   }
  };
  const contentSubscription=model.onDidChangeContent(onContentChange);
+ const willSubscription=model.onWillChangeContent?.(onWillChange);
  const onKeyDown=event=>{
   const browser=event.browserEvent,key=(browser?.key||'').toLowerCase();
   if((browser?.ctrlKey||browser?.metaKey)&&(key==='z'||key==='y'))armedUntil=Date.now()+WATCH_WINDOW_MS;
@@ -83,22 +116,26 @@ export function createSelectionHistory({editor,model,monaco,undoManager}){
    const entry=pending.item?.meta.get(SNAPSHOT);
    const after=collectSelection(editor,model),afterText=model.getValue();
    if(entry){entry.after=after;entry.afterLength=afterText.length;entry.afterText=afterText;}
-   if(after){
+   if(after&&pending.item){
     records.push({before:pending.before,after,beforeText:pending.beforeText,afterText});
     if(records.length>MAX_RECORDS)records.shift();
    }
-   pending=null;
+   pending=null;captured=null;
    undoManager.stopCapturing();
   },
   undo(){
-   const item=undoManager.undo();
+   restoring=true;
+   let item;
+   try{item=undoManager.undo();}finally{restoring=false;}
    const entry=item?.meta.get(SNAPSHOT);
    if(!entry)return false;
    transfer(entry,undoManager.redoStack,item);
    return restore(entry,'before',model.getValueLength());
   },
   redo(){
-   const item=undoManager.redo();
+   restoring=true;
+   let item;
+   try{item=undoManager.redo();}finally{restoring=false;}
    const entry=item?.meta.get(SNAPSHOT);
    if(!entry)return false;
    transfer(entry,undoManager.undoStack,item);
@@ -108,6 +145,7 @@ export function createSelectionHistory({editor,model,monaco,undoManager}){
    undoManager.off('stack-item-added',onAdded);
    undoManager.off('stack-item-updated',onUpdated);
    contentSubscription?.dispose?.();
+   willSubscription?.dispose?.();
    keySubscription?.dispose?.();
   }
  };

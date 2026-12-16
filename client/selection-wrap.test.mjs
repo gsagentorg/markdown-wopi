@@ -21,6 +21,9 @@ function makeModel(text){
  const model={
   text,handlers:[],
   onDidChangeContent(fn){model.handlers.push(fn);return {dispose(){const at=model.handlers.indexOf(fn);if(at>=0)model.handlers.splice(at,1);}};},
+  willHandlers:[],
+  onWillChangeContent(fn){model.willHandlers.push(fn);return {dispose(){const at=model.willHandlers.indexOf(fn);if(at>=0)model.willHandlers.splice(at,1);}};},
+  fireWillChange(){for(const fn of [...model.willHandlers])fn({});},
   setText(next){model.text=next;for(const fn of [...model.handlers])fn({});},
   getValue(){return model.text;},
   getValueLength(){return model.text.length;},
@@ -39,6 +42,7 @@ function makeEditor(model){
   setSelections(selections){editor.setCalls++;editor.selections=selections;},
   executeEdits(_id,edits,endCursorState){
    editor.editCalls++;
+   model.fireWillChange();
    const changes=edits.map(edit=>({start:model.getOffsetAt(edit.range.getStartPosition()),end:model.getOffsetAt(edit.range.getEndPosition()),text:edit.text})).sort((a,b)=>b.start-a.start);
    for(const change of changes)model.setText(model.text.slice(0,change.start)+change.text+model.text.slice(change.end));
    editor.onEdits?.();
@@ -176,9 +180,26 @@ test('undoing the second of two wraps restores the first wrap selection',()=>{
  const h=harness('word');h.press('$');h.press('$');assert.equal(h.text,'$$word$$');
  assert.equal(h.history.undo(),true);assert.equal(h.text,'$word$');assert.deepEqual(h.selected(),['word']);assert.deepEqual(h.fields(),[[1,2,1,6]]);
 });
-test('ordinary typing undo and redo keep the default selection behaviour',()=>{
- const h=harness('word');h.editor.onEdits();h.history.undo();
- assert.equal(h.editor.setCalls,0);assert.equal(h.history.redo(),false);assert.equal(h.editor.setCalls,0);
+test('general typing undo restores the caret and redo restores the post-typing caret',async()=>{
+ const h=harness('word',[[1,3,1,3]]);
+ h.editor.selections=[new Selection(1,3,1,3)];
+ h.editor.executeEdits('typing',[{range:new Selection(1,3,1,3),text:'X'}],()=>[new Selection(1,4,1,4)]);
+ assert.equal(h.text,'woXrd');
+ await new Promise(r=>setTimeout(r,0));
+ assert.equal(h.history.undo(),true);
+ assert.equal(h.text,'word');assert.deepEqual(h.fields(),[[1,3,1,3]]);
+ assert.equal(h.history.redo(),true);
+ assert.equal(h.text,'woXrd');assert.deepEqual(h.fields(),[[1,4,1,4]]);
+});
+test('undo restores a multi-cursor caret set before an ordinary deletion',async()=>{
+ const h=harness('one two\nthree',[[1,2,1,2],[2,3,2,3]]);
+ h.editor.executeEdits('typing',h.editor.selections.map(sel=>({range:sel,text:''})),()=>[new Selection(1,1,1,1),new Selection(2,2,2,2)]);
+ await new Promise(r=>setTimeout(r,0));
+ h.history.undo();
+ assert.deepEqual(h.fields(),[[1,2,1,2],[2,3,2,3]]);
+});
+test('a stack item without a recorded model change keeps the default behaviour',()=>{
+ const h=harness('word');h.editor.onEdits();assert.equal(h.history.undo(),false);assert.equal(h.editor.setCalls,0);
 });
 test('a changed document length makes a stale snapshot inapplicable',()=>{
  const h=harness('word',undefined,{trackContent:false});h.press('$');h.model.text='word and a remote paragraph';
