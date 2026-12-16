@@ -53,6 +53,7 @@ export function createSelectionHistory({editor,model,monaco,undoManager}={}){
   });
  };
  const attach=stackItem=>{
+  if(restoring)return;
   if(!pending){
    if(captured){
     const entry=entryFor(captured.selection,captured.text);
@@ -111,6 +112,8 @@ export function createSelectionHistory({editor,model,monaco,undoManager}={}){
    if(!undo)return;
    onAdded=({stackItem})=>attach(stackItem);
    onUpdated=({stackItem})=>{
+    captured=null;
+    if(restoring)return;
     if(pending){attach(stackItem);return;}
     const entry=stackItem.meta.get(SNAPSHOT);
     if(entry)scheduleAfter(stackItem,true);
