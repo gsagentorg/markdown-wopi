@@ -27,7 +27,15 @@ export function selectionFromSnapshot(snapshot,model,monaco){
 export function createSelectionHistory({editor,model,monaco,undoManager}){
  let pending=null,lastText=model.getValue(),armedUntil=0,restoring=false,captured=null;
  const records=[];
- const entryFor=(before,beforeText)=>({before,beforeLength:beforeText.length,after:null,afterLength:null,beforeText,afterText:null});
+ const entryFor=(before,beforeText)=>({before,beforeLength:beforeText.length,after:null,afterLength:null,_beforeText:beforeText,_afterText:null});
+ // Keep only a small window of recent before/after texts (not on every stack item) so the
+ // transition fallback cannot grow memory with the undo depth.
+ const remember=(entry)=>{
+  if(!entry?.after||entry._beforeText==null||entry._afterText==null)return;
+  records.push({before:entry.before,after:entry.after,beforeText:entry._beforeText,afterText:entry._afterText});
+  if(records.length>MAX_RECORDS)records.shift();
+  entry._beforeText=null;entry._afterText=null;
+ };
  const onAdded=({stackItem})=>attach(stackItem);
  const onUpdated=({stackItem})=>{
   if(pending){attach(stackItem);return;}
@@ -42,8 +50,10 @@ export function createSelectionHistory({editor,model,monaco,undoManager}){
    const entry=stackItem.meta.get(SNAPSHOT);
    if(!entry||(!refresh&&entry.after))return;
    entry.after=collectSelection(editor,model);
-   entry.afterText=model.getValue();
-   entry.afterLength=entry.afterText.length;
+   const afterText=model.getValue();
+   entry.afterLength=afterText.length;
+   entry._afterText=afterText;
+   remember(entry);
   });
  };
  // Every tracked edit gets a snapshot, not only auto-wraps: before is the selection/text just
@@ -83,8 +93,9 @@ export function createSelectionHistory({editor,model,monaco,undoManager}){
   const target=stack.at(-1);
   if(target&&target!==item&&!target.meta.has(SNAPSHOT))target.meta.set(SNAPSHOT,entry);
  };
- // Fallback for undos performed outside this module: replay a recorded wrap transition only
- // right after an undo/redo shortcut was pressed.
+ // Fallback for undos performed outside this module (Monaco's own undo command, or a browser
+ // path that bypasses ours): replay a recorded before/after transition only right after an
+ // undo/redo shortcut was pressed. Remote edits outside that window never move the caret.
  const onContentChange=()=>{
   const text=model.getValue(),previous=lastText;
   lastText=text;
@@ -115,11 +126,7 @@ export function createSelectionHistory({editor,model,monaco,undoManager}){
    if(!pending)return;
    const entry=pending.item?.meta.get(SNAPSHOT);
    const after=collectSelection(editor,model),afterText=model.getValue();
-   if(entry){entry.after=after;entry.afterLength=afterText.length;entry.afterText=afterText;}
-   if(after&&pending.item){
-    records.push({before:pending.before,after,beforeText:pending.beforeText,afterText});
-    if(records.length>MAX_RECORDS)records.shift();
-   }
+   if(entry){entry.after=after;entry.afterLength=afterText.length;entry._afterText=afterText;remember(entry);}
    pending=null;captured=null;
    undoManager.stopCapturing();
   },

@@ -243,6 +243,16 @@ test('content transition restores a wrap selection when undo runs outside the hi
  h.model.setText('word');
  assert.deepEqual(h.selected(),['word']);assert.deepEqual(h.fields(),[[1,1,1,5]]);
 });
+test('the content fallback restores a typed edit undone outside the history',async()=>{
+ const h=harness('word',[[1,3,1,3]]);
+ h.editor.selections=[new Selection(1,3,1,3)];
+ h.editor.executeEdits('typing',[{range:new Selection(1,3,1,3),text:'X'}],()=>[new Selection(1,4,1,4)]);
+ await new Promise(r=>setTimeout(r,0));
+ h.press('z',{ctrlKey:true});
+ h.editor.selections=[new Selection(1,4,1,4)];
+ h.model.setText('word');
+ assert.deepEqual(h.fields(),[[1,3,1,3]]);
+});
 test('the content fallback ignores transitions without a recent undo shortcut',()=>{
  const h=harness('word');h.press('$');
  h.editor.selections=[new Selection(1,5,1,5)];h.model.setText('word');
