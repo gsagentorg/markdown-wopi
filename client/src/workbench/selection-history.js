@@ -24,10 +24,12 @@ export function selectionFromSnapshot(snapshot,model,monaco){
  });
 }
 
-export function createSelectionHistory({editor,model,monaco,undoManager}){
- let pending=null,lastText=model.getValue(),armedUntil=0,restoring=false,captured=null;
+export function createSelectionHistory({editor,model,monaco,undoManager}={}){
+ let pending=null,lastText=model.getValue(),lastSelection=collectSelection(editor,model),armedUntil=0,restoring=false,captured=null;
  const records=[];
- const entryFor=(before,beforeText)=>({before,beforeLength:beforeText.length,after:null,afterLength:null,_beforeText:beforeText,_afterText:null});
+ let undo=null;
+ let onAdded,onUpdated;
+ const entryFor=(before,beforeText)=>({before,beforeLength:(beforeText??'').length,after:null,afterLength:null,_beforeText:beforeText??null,_afterText:null});
  // Keep only a small window of recent before/after texts (not on every stack item) so the
  // transition fallback cannot grow memory with the undo depth.
  const remember=(entry)=>{
@@ -35,12 +37,6 @@ export function createSelectionHistory({editor,model,monaco,undoManager}){
   records.push({before:entry.before,after:entry.after,beforeText:entry._beforeText,afterText:entry._afterText});
   if(records.length>MAX_RECORDS)records.shift();
   entry._beforeText=null;entry._afterText=null;
- };
- const onAdded=({stackItem})=>attach(stackItem);
- const onUpdated=({stackItem})=>{
-  if(pending){attach(stackItem);return;}
-  const entry=stackItem.meta.get(SNAPSHOT);
-  if(entry)scheduleAfter(stackItem,true);
  };
  // A monotonic editing step's selection after the change settles is only known once the key/input
  // handler that produced it has returned, so it is recorded in a microtask.
@@ -55,13 +51,6 @@ export function createSelectionHistory({editor,model,monaco,undoManager}){
    entry._afterText=afterText;
    remember(entry);
   });
- };
- // Every tracked edit gets a snapshot, not only auto-wraps: before is the selection/text just
- // before the model change that produced the stack item. Remote transactions have no tracked
- // stack item, so their capture is simply replaced by the next local edit's.
- const onWillChange=()=>{
-  if(restoring)return;
-  captured={selection:collectSelection(editor,model),text:model.getValue()};
  };
  const attach=stackItem=>{
   if(!pending){
@@ -79,8 +68,29 @@ export function createSelectionHistory({editor,model,monaco,undoManager}){
   }
   captured=null;
  };
- undoManager.on('stack-item-added',onAdded);
- undoManager.on('stack-item-updated',onUpdated);
+ // Listener order matters: this content listener is registered before the Yjs binding's, so on a
+ // local edit it captures the pre-edit selection/text before the binding creates the undo item.
+ const onContentChange=()=>{
+  const text=model.getValue(),previous=lastText;
+  if(!restoring&&!pending)captured={selection:lastSelection,text:previous};
+  lastText=text;
+  // Fallback for undos performed outside this module (Monaco's own undo command, or a browser
+  // path that bypasses ours): replay a recorded before/after transition only right after an
+  // undo/redo shortcut was pressed. Remote edits outside that window never move the caret.
+  if(restoring||Date.now()>armedUntil)return;
+  for(const record of records){
+   if(previous===record.afterText&&text===record.beforeText){editor.setSelections(selectionFromSnapshot(record.before,model,monaco));return;}
+   if(previous===record.beforeText&&text===record.afterText){editor.setSelections(selectionFromSnapshot(record.after,model,monaco));return;}
+  }
+ };
+ const onSelectionChange=()=>{lastSelection=collectSelection(editor,model);};
+ const contentSubscription=model.onDidChangeContent(onContentChange);
+ const selectionSubscription=editor.onDidChangeCursorSelection?.(onSelectionChange);
+ const onKeyDown=event=>{
+  const browser=event.browserEvent,key=(browser?.key||'').toLowerCase();
+  if((browser?.ctrlKey||browser?.metaKey)&&(key==='z'||key==='y'))armedUntil=Date.now()+WATCH_WINDOW_MS;
+ };
+ const keySubscription=editor.onKeyDown(onKeyDown);
  const restore=(entry,phase,length)=>{
   const snapshot=entry?.[phase];
   if(!snapshot||entry[phase+'Length']!==length)return false;
@@ -93,33 +103,28 @@ export function createSelectionHistory({editor,model,monaco,undoManager}){
   const target=stack.at(-1);
   if(target&&target!==item&&!target.meta.has(SNAPSHOT))target.meta.set(SNAPSHOT,entry);
  };
- // Fallback for undos performed outside this module (Monaco's own undo command, or a browser
- // path that bypasses ours): replay a recorded before/after transition only right after an
- // undo/redo shortcut was pressed. Remote edits outside that window never move the caret.
- const onContentChange=()=>{
-  const text=model.getValue(),previous=lastText;
-  lastText=text;
-  if(Date.now()>armedUntil)return;
-  for(const record of records){
-   if(previous===record.afterText&&text===record.beforeText){editor.setSelections(selectionFromSnapshot(record.before,model,monaco));return;}
-   if(previous===record.beforeText&&text===record.afterText){editor.setSelections(selectionFromSnapshot(record.after,model,monaco));return;}
-  }
- };
- const contentSubscription=model.onDidChangeContent(onContentChange);
- const willSubscription=model.onWillChangeContent?.(onWillChange);
- const onKeyDown=event=>{
-  const browser=event.browserEvent,key=(browser?.key||'').toLowerCase();
-  if((browser?.ctrlKey||browser?.metaKey)&&(key==='z'||key==='y'))armedUntil=Date.now()+WATCH_WINDOW_MS;
- };
- const keySubscription=editor.onKeyDown(onKeyDown);
- return {
+ const api={
+  setUndoManager(next){
+   if(undo===next)return;
+   if(undo){undo.off('stack-item-added',onAdded);undo.off('stack-item-updated',onUpdated);}
+   undo=next;
+   if(!undo)return;
+   onAdded=({stackItem})=>attach(stackItem);
+   onUpdated=({stackItem})=>{
+    if(pending){attach(stackItem);return;}
+    const entry=stackItem.meta.get(SNAPSHOT);
+    if(entry)scheduleAfter(stackItem,true);
+   };
+   undo.on('stack-item-added',onAdded);
+   undo.on('stack-item-updated',onUpdated);
+  },
   begin(options={}){
    const before=options.before||collectSelection(editor,model);
    const beforeText=options.text??model.getValue();
    pending=before?{before,beforeText,item:null}:null;
    // A new wrap gets its own undo step; a salvage of an IME literal insertion must merge into
    // the insertion's stack item so one undo restores the text from before that insertion.
-   if(pending&&options.boundary!==false)undoManager.stopCapturing();
+   if(pending&&options.boundary!==false)undo?.stopCapturing();
    return !!pending;
   },
   commit(){
@@ -128,32 +133,35 @@ export function createSelectionHistory({editor,model,monaco,undoManager}){
    const after=collectSelection(editor,model),afterText=model.getValue();
    if(entry){entry.after=after;entry.afterLength=afterText.length;entry._afterText=afterText;remember(entry);}
    pending=null;captured=null;
-   undoManager.stopCapturing();
+   undo?.stopCapturing();
   },
   undo(){
+   if(!undo)return false;
    restoring=true;
    let item;
-   try{item=undoManager.undo();}finally{restoring=false;}
+   try{item=undo.undo();}finally{restoring=false;}
    const entry=item?.meta.get(SNAPSHOT);
    if(!entry)return false;
-   transfer(entry,undoManager.redoStack,item);
+   transfer(entry,undo.redoStack,item);
    return restore(entry,'before',model.getValueLength());
   },
   redo(){
+   if(!undo)return false;
    restoring=true;
    let item;
-   try{item=undoManager.redo();}finally{restoring=false;}
+   try{item=undo.redo();}finally{restoring=false;}
    const entry=item?.meta.get(SNAPSHOT);
    if(!entry)return false;
-   transfer(entry,undoManager.undoStack,item);
+   transfer(entry,undo.undoStack,item);
    return restore(entry,'after',model.getValueLength());
   },
   destroy(){
-   undoManager.off('stack-item-added',onAdded);
-   undoManager.off('stack-item-updated',onUpdated);
+   if(undo&&onAdded){undo.off('stack-item-added',onAdded);undo.off('stack-item-updated',onUpdated);}
    contentSubscription?.dispose?.();
-   willSubscription?.dispose?.();
+   selectionSubscription?.dispose?.();
    keySubscription?.dispose?.();
   }
  };
+ api.setUndoManager(undoManager);
+ return api;
 }

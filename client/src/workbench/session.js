@@ -56,8 +56,11 @@ export function mountSession({editorHost,previewHost,store}){
   features=registerMarkdown(monaco);previewSync=connectMonacoPreview(editor,previewHost);pipeline=createPreviewPipeline({fallback:renderMarkdown,render(html,duration){if(closed)return;const top=previewHost.scrollTop;previewHost.innerHTML=html;previewHost.scrollTop=top;previewSync.afterRender();store.set({duration});},onError:notice});
   ydoc=new Y.Doc();const ytext=ydoc.getText('markdown');if(demo)ytext.insert(0,initial);
   else {provider=new WebsocketProvider(appWsUrl('collab'),data.collab.roomId,ydoc,{params:{sid},connect:false,disableBc:true,maxBackoffTime:5000});provider.messageHandlers[4]=(_encoder,decoder)=>{try{void renderStatus(JSON.parse(decoding.readVarString(decoder)));}catch{notice('协作状态消息无效');}};}
+  // Register the selection-history content listener before the binding so it sees the pre-edit
+  // state of every local model change before the binding turns it into an undo stack item.
+  selectionHistory=createSelectionHistory({editor,model,monaco});
   binding=new MonacoBinding(ytext,model,new Set([editor]),provider?.awareness);undo=new Y.UndoManager(ytext,{trackedOrigins:new Set([binding])});
-  selectionHistory=createSelectionHistory({editor,model,monaco,undoManager:undo});
+  selectionHistory.setUndoManager(undo);
   editor.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyZ,()=>selectionHistory.undo());editor.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyMod.Shift|monaco.KeyCode.KeyZ,()=>selectionHistory.redo());editor.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyY,()=>selectionHistory.redo());editor.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyS,save);editor.addCommand(monaco.KeyMod.Alt|monaco.KeyCode.KeyZ,()=>controller.setWrapped(!snapshot().wrapped));
   // IME-aware auto-wrap: a literal delimiter keypress in Chinese mode still wraps, while every
   // key a composition owns is left to the IME. beforeinput confirms what keydown could not.

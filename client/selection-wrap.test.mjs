@@ -35,18 +35,23 @@ function makeModel(text){
 }
 function makeEditor(model){
  const editor={
-  selections:[],setCalls:0,editCalls:0,onEdits:null,keyDownHandlers:[],keyUpHandlers:[],
+  selections:[],setCalls:0,editCalls:0,onEdits:null,keyDownHandlers:[],keyUpHandlers:[],selectionHandlers:[],
+  onDidChangeCursorSelection(fn){editor.selectionHandlers.push(fn);return {dispose(){const at=editor.selectionHandlers.indexOf(fn);if(at>=0)editor.selectionHandlers.splice(at,1);}};},
+  notifySelection(){for(const fn of [...editor.selectionHandlers])fn({});},
   onKeyDown(fn){editor.keyDownHandlers.push(fn);return {dispose(){const at=editor.keyDownHandlers.indexOf(fn);if(at>=0)editor.keyDownHandlers.splice(at,1);}};},
   onKeyUp(fn){editor.keyUpHandlers.push(fn);return {dispose(){const at=editor.keyUpHandlers.indexOf(fn);if(at>=0)editor.keyUpHandlers.splice(at,1);}};},
   getSelections(){return editor.selections;},
-  setSelections(selections){editor.setCalls++;editor.selections=selections;},
+  setSelections(selections){editor.setCalls++;editor.selections=selections;editor.notifySelection();},
   executeEdits(_id,edits,endCursorState){
    editor.editCalls++;
    model.fireWillChange();
    const changes=edits.map(edit=>({start:model.getOffsetAt(edit.range.getStartPosition()),end:model.getOffsetAt(edit.range.getEndPosition()),text:edit.text})).sort((a,b)=>b.start-a.start);
-   for(const change of changes)model.setText(model.text.slice(0,change.start)+change.text+model.text.slice(change.end));
+   let nextText=model.text;
+   for(const change of changes)nextText=nextText.slice(0,change.start)+change.text+nextText.slice(change.end);
+   model.setText(nextText);
    editor.onEdits?.();
    editor.selections=endCursorState([]);
+   editor.notifySelection();
   }
  };
  return editor;
@@ -77,7 +82,9 @@ function harness(text,ranges,{readOnly=false,trackContent=true}={}){
  const wrap=createWrapController({editor,model,monaco,isReadOnly:()=>readOnly,history});
  editor.onEdits=()=>{undoManager.addItem();content.push(model.text);};
  editor.selections=(ranges||[[1,1,text.split('\n').length,text.split('\n').at(-1).length+1]]).map(range=>new Selection(...range));
+ editor.notifySelection();
  return {
+  select(ranges){editor.selections=ranges.map(range=>new Selection(...range));editor.notifySelection();},
   model,editor,undoManager,history,wrap,
   press(key,browser={}){const e=event({key,...browser});for(const fn of editor.keyDownHandlers)fn(e);wrap.handleKeyDown(e);return e;},
   beforeInput(data,extra={}){const e=event();Object.assign(e,{inputType:'insertText',data,...extra});wrap.handleBeforeInput(e);return e;},
@@ -182,7 +189,7 @@ test('undoing the second of two wraps restores the first wrap selection',()=>{
 });
 test('general typing undo restores the caret and redo restores the post-typing caret',async()=>{
  const h=harness('word',[[1,3,1,3]]);
- h.editor.selections=[new Selection(1,3,1,3)];
+ h.select([[1,3,1,3]]);
  h.editor.executeEdits('typing',[{range:new Selection(1,3,1,3),text:'X'}],()=>[new Selection(1,4,1,4)]);
  assert.equal(h.text,'woXrd');
  await new Promise(r=>setTimeout(r,0));
@@ -197,6 +204,15 @@ test('undo restores a multi-cursor caret set before an ordinary deletion',async(
  await new Promise(r=>setTimeout(r,0));
  h.history.undo();
  assert.deepEqual(h.fields(),[[1,2,1,2],[2,3,2,3]]);
+});
+test('undo restores a multi-cursor box selection after typing over it',async()=>{
+ const h=harness('one two\nthree four\nfive six',[[1,1,1,4],[2,1,2,4],[3,1,3,4]]);
+ h.editor.executeEdits('typing',h.editor.selections.map(sel=>({range:sel,text:'X'})),()=>[new Selection(1,2,1,2),new Selection(2,2,2,2),new Selection(3,2,3,2)]);
+ await new Promise(r=>setTimeout(r,0));
+ assert.equal(h.text,'X two\nXee four\nXe six');
+ assert.equal(h.history.undo(),true);
+ assert.equal(h.text,'one two\nthree four\nfive six');
+ assert.deepEqual(h.fields(),[[1,1,1,4],[2,1,2,4],[3,1,3,4]]);
 });
 test('a stack item without a recorded model change keeps the default behaviour',()=>{
  const h=harness('word');h.editor.onEdits();assert.equal(h.history.undo(),false);assert.equal(h.editor.setCalls,0);
@@ -245,11 +261,11 @@ test('content transition restores a wrap selection when undo runs outside the hi
 });
 test('the content fallback restores a typed edit undone outside the history',async()=>{
  const h=harness('word',[[1,3,1,3]]);
- h.editor.selections=[new Selection(1,3,1,3)];
+ h.select([[1,3,1,3]]);
  h.editor.executeEdits('typing',[{range:new Selection(1,3,1,3),text:'X'}],()=>[new Selection(1,4,1,4)]);
  await new Promise(r=>setTimeout(r,0));
  h.press('z',{ctrlKey:true});
- h.editor.selections=[new Selection(1,4,1,4)];
+ h.select([[1,4,1,4]]);
  h.model.setText('word');
  assert.deepEqual(h.fields(),[[1,3,1,3]]);
 });
@@ -279,7 +295,7 @@ test('wrap history snapshots are attached to the stack item and capture boundari
 });
 test('pruneDrafts is imported from the draft store',()=>assert.ok(sessionSource.includes("import {pruneDrafts} from '../draft-store.js';")));
 test('session wires both fixes into the editor commands and DOM listeners',()=>{
- assert.ok(sessionSource.includes('createSelectionHistory({editor,model,monaco,undoManager:undo})'));
+ assert.ok(sessionSource.includes('createSelectionHistory({editor,model,monaco})')&&sessionSource.includes('selectionHistory.setUndoManager(undo);'));
  assert.ok(sessionSource.includes('()=>selectionHistory.undo()')&&sessionSource.includes('()=>selectionHistory.redo()'));
  assert.ok(sessionSource.includes('createWrapController({editor,model,monaco,isReadOnly:'));
  assert.ok(sessionSource.includes("'beforeinput',onBeforeInput,true")&&sessionSource.includes("'input',onInput"));
