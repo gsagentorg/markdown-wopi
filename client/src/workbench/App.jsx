@@ -6,7 +6,7 @@ import {PanelLeft,Columns2,Code2,Eye,MoreHorizontal,Download,RotateCw,Save,Check
 import {createStore,initialState,statusPresentation,OUTLINE_DRAWER_AT,outlineOpenForWidth,layoutForWidth} from './state.js';
 import {mountSession} from './session.js';
 import * as monaco from 'monaco-editor/esm/vs/editor/editor.main.js';
-import {buildHunks,chooseMerge,diffLines} from '../merge-core.js';
+import {buildHunks,chooseMerge,changeHunks,chooseIncoming,diffLines} from '../merge-core.js';
 
 const IconButton=forwardRef(function IconButton({label,children,className='',...props},ref){return <button ref={ref} type="button" className={'icon-button '+className} aria-label={label} {...props}>{children}</button>;});
 function Hint({label,children}){return <Tooltip.Root><Tooltip.Trigger asChild>{children}</Tooltip.Trigger><Tooltip.Portal><Tooltip.Content className="tooltip" sideOffset={7}>{label}</Tooltip.Content></Tooltip.Portal></Tooltip.Root>;}
@@ -55,7 +55,7 @@ function MergeEditor({model,actions,busy}){
  },[model]);
  useEffect(()=>{
   if(!mounted)return;const st=stateRef.current;if(!st||manual)return;
-  const res=chooseMerge(model.base,model.ours,model.theirs,picks);
+  const res=model.incoming?chooseIncoming(model.base,model.theirs,picks):chooseMerge(model.base,model.ours,model.theirs,picks);
   st.ranges=res.ranges;
   const top=st.result.getScrollTop();
   st.applying=true;st.resultModel.setValue(res.text.join('\n'));st.applying=false;
@@ -88,7 +88,7 @@ function MergeEditor({model,actions,busy}){
    <Dialog.Close asChild><button className="text-button">取消</button></Dialog.Close>
    <button type="button" className="text-button accent" onClick={finish} disabled={busy||remaining>0}>{busy?'正在保存…':remaining>0?('还有 '+remaining+' 处未选择'):'完成合并'}</button>
   </header>
-  <Dialog.Description className="merge-desc">{hunks.length?(manual?'已手动编辑合并结果；逐块选择已停用，可「根据选择重置结果」后继续。':'逐块选择保留当前、传入或两者；全部解决后可完成合并。合并结果仍按既有文件锁与串行保存写回。'):'本地相对基线没有改动，是云端被外部改写。当前（本地）、传入（云端）与合并结果都已列出，结果默认采用云端内容；可直接完成，或用本地内容覆盖云端。'}</Dialog.Description>
+  <Dialog.Description className="merge-desc">{hunks.length?(manual?'已手动编辑合并结果；逐块选择已停用，可「根据选择重置结果」后继续。':model.incoming?'云端相对基线有改动，本地没有改动；逐块选择保留当前（本地）或采用传入（云端），全部选择后可完成合并。':'逐块选择保留当前、传入或两者；全部解决后可完成合并。合并结果仍按既有文件锁与串行保存写回。'):cloudOnly?'本地相对基线没有改动，是云端被外部改写。当前（本地）、传入（云端）与合并结果都已列出，可直接完成，或用本地内容覆盖云端。':'两边的改动互不重叠，结果已自动合并；可直接完成。'}</Dialog.Description>
   <div className="merge-body">
    <div className="merge-panes">
     <section className="merge-pane"><header><span>当前（本地）</span><span className="subtle-count">{model.ours.split('\n').length} 行</span></header><div ref={oursHostRef} className="merge-pane-host"/></section>
@@ -104,7 +104,7 @@ function MergeEditor({model,actions,busy}){
 }
 function ConflictDialog({s,actions,returnFocus}){
  const c=s.conflict;
- const model=useMemo(()=>{if(!c)return null;const lf=t=>String(t||'').replace(/\r\n/g,'\n');const base=lf(c.base),ours=lf(c.ours),theirs=lf(c.theirs);return {base,ours,theirs,hunks:buildHunks(base,ours,theirs).hunks};},[c]);
+ const model=useMemo(()=>{if(!c)return null;const lf=t=>String(t||'').replace(/\r\n/g,'\n');const base=lf(c.base),ours=lf(c.ours),theirs=lf(c.theirs);const incoming=base===ours&&theirs!==ours;const hunks=incoming?changeHunks(base,theirs).hunks:buildHunks(base,ours,theirs).hunks;return {base,ours,theirs,incoming,hunks};},[c]);
  return <Dialog.Root open={!!c} onOpenChange={open=>{if(!open)actions.closeConflict();}}>
   <Dialog.Portal><Dialog.Overlay className="dialog-overlay"/>
    <Dialog.Content className="merge-dialog" onCloseAutoFocus={e=>{e.preventDefault();returnFocus?.();}}>

@@ -350,6 +350,68 @@ export function chooseMerge(base, ours, theirs, picks = {}) {
   return { text, pending, ranges };
 }
 
+/**
+ * 只有云端（theirs）相对 base 改动时，把改动按 diffLines 聚成可逐块选择的 hunk：
+ * 每个 hunk 的 ours = base 对应片段（保留本地），theirs = 云端片段。
+ */
+export function changeHunks(baseText, theirsText) {
+  const baseLines = splitLines(baseText);
+  const runs = diffLines(baseText, theirsText);
+  const hunks = [];
+  let basePos = 0;
+  for (let i = 0; i < runs.length; i++) {
+    const run = runs[i];
+    if (run.type === 'equal') {
+      basePos += run.lines.length;
+      continue;
+    }
+    const start = basePos;
+    const ours = [];
+    const theirs = [];
+    while (i < runs.length && runs[i].type !== 'equal') {
+      const r = runs[i];
+      if (r.type === 'delete') {
+        ours.push(...r.lines);
+        basePos += r.lines.length;
+      } else {
+        theirs.push(...r.lines);
+      }
+      i++;
+    }
+    i--;
+    hunks.push({ id: hunks.length, kind: 'incoming', baseStart: start, baseEnd: basePos, ours, theirs });
+  }
+  return { baseLines, hunks };
+}
+
+/**
+ * 按 picks 渲染「仅云端改动」的合并结果，并返回各 hunk 在结果中的行区间。
+ * picks: {[id]: 'ours'|'theirs'|'both'}，未选默认保留当前（base）。
+ */
+export function chooseIncoming(baseText, theirsText, picks = {}) {
+  const { baseLines, hunks } = changeHunks(baseText, theirsText);
+  const text = [];
+  const ranges = [];
+  let pending = 0;
+  let pos = 0;
+  let hi = 0;
+  for (;;) {
+    if (hi < hunks.length && hunks[hi].baseStart === pos) {
+      const h = hunks[hi++];
+      const pick = picks ? picks[h.id] : undefined;
+      if (pick !== 'ours' && pick !== 'theirs' && pick !== 'both') pending++;
+      const lines = pick === 'theirs' ? h.theirs : pick === 'both' ? h.ours.concat(h.theirs) : h.ours;
+      ranges.push({ id: h.id, start: text.length, end: text.length + lines.length, pick: pick || 'ours' });
+      for (const line of lines) text.push(line);
+      if (h.baseEnd > pos) pos = h.baseEnd;
+      continue;
+    }
+    if (pos >= baseLines.length) break;
+    text.push(baseLines[pos++]);
+  }
+  return { text, pending, ranges };
+}
+
 export function applyChoices(base, ours, theirs, decisions) {
   const ctx = analyze(base, ours, theirs);
   const picks = new Map();

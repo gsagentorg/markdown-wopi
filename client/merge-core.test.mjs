@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { diffLines, buildHunks, applyChoices, chooseMerge } from './src/merge-core.js';
+import { diffLines, buildHunks, applyChoices, chooseMerge, changeHunks, chooseIncoming } from './src/merge-core.js';
 
 /* 约定：string[] 结果 join("\n") 还原文本；尾换行 = 末位空字符串元素。 */
 const asText = (lines) => lines.join('\n');
@@ -242,7 +242,7 @@ test('CRLF 与 LF 文档共用同一行级合并，CRLF 的 \r 原样保留', ()
   const same = applyChoices('a\r\nb\r\nc', 'a\r\nb\r\nOURS', 'a\r\nb\r\nTHEIRS', [{ id: 0, pick: 'theirs' }]);
   assert.deepStrictEqual(same, { text: ['a\r', 'b\r', 'THEIRS'], pending: 0 });
 });
-test('本地没改、云端被改时没有冲突块（弹窗改用 diff 视图展示云端改动）', () => {
+test('本地没改、云端被改时底层没有冲突块（UI 用 changeHunks 逐块展示）', () => {
   const base = 'a\nb\nc';
   const result = buildHunks(base, base, 'a\nB\nc');
   assert.deepStrictEqual(result.hunks, []);
@@ -261,4 +261,33 @@ test('chooseMerge 支持两者组合并给出结果行区间', () => {
   assert.equal(pending.pending, 1);
   assert.deepStrictEqual(pending.ranges, [{ id: 0, start: 1, end: 2, pick: 'ours' }]);
   assert.deepStrictEqual(chooseMerge(base, ours, theirs, { 0: 'theirs' }).text, ['a', 'T', 'c']);
+});
+
+test('仅云端改动时按 hunk 切分并可逐块选择（含纯插入）', () => {
+  const base = 'a\nb\nc\nd\ne';
+  const theirs = 'a\nB\nc\nD\ne';
+  const { hunks } = changeHunks(base, theirs);
+  assert.deepStrictEqual(hunks.map((h) => [h.baseStart, h.baseEnd, h.ours, h.theirs]), [
+    [1, 2, ['b'], ['B']],
+    [3, 4, ['d'], ['D']],
+  ]);
+  const first = chooseIncoming(base, theirs, { 0: 'theirs' });
+  assert.deepStrictEqual(first.text, ['a', 'B', 'c', 'd', 'e']);
+  assert.equal(first.pending, 1);
+  assert.deepStrictEqual(first.ranges, [
+    { id: 0, start: 1, end: 2, pick: 'theirs' },
+    { id: 1, start: 3, end: 4, pick: 'ours' },
+  ]);
+  const both = chooseIncoming(base, theirs, { 0: 'both', 1: 'theirs' });
+  assert.deepStrictEqual(both.text, ['a', 'b', 'B', 'c', 'D', 'e']);
+  assert.equal(both.pending, 0);
+  const none = chooseIncoming(base, theirs, {});
+  assert.deepStrictEqual(none.text, base.split('\n'));
+  assert.equal(none.pending, 2);
+  const ins = 'a\nX\nb';
+  assert.deepStrictEqual(changeHunks('a\nb', ins).hunks.map((h) => [h.baseStart, h.baseEnd, h.ours, h.theirs]), [
+    [1, 1, [], ['X']],
+  ]);
+  assert.deepStrictEqual(chooseIncoming('a\nb', ins, { 0: 'theirs' }).text, ['a', 'X', 'b']);
+  assert.deepStrictEqual(chooseIncoming('a\nb', ins, { 0: 'ours' }).text, ['a', 'b']);
 });
