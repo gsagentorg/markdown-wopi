@@ -248,7 +248,7 @@ function byStart(x, y) {
  * 渲染合并结果。pickFor(info) 返回该 conflict hunk 采用的 string[]。
  * 非冲突改动按各自一侧自动落位（同一插入点至多一侧，否则已判为冲突）。
  */
-function renderMerge(ctx, pickFor) {
+function renderMerge(ctx, pickFor, track) {
   const { baseLines, oursSegs, theirsSegs, infos } = ctx;
   const baseLen = baseLines.length;
   const oList = oursSegs.filter((s) => s.clusterId === undefined).sort(byStart);
@@ -275,7 +275,9 @@ function renderMerge(ctx, pickFor) {
     if (ci < infos.length && infos[ci].baseStart === pos) {
       const info = infos[ci];
       ci++;
-      for (const line of pickFor(info)) out.push(line);
+      const lines = pickFor(info);
+      if (track) track(info, out.length, lines);
+      for (const line of lines) out.push(line);
       if (info.baseEnd > pos) pos = info.baseEnd;
       while (oi < oList.length && oList[oi].baseStart < pos) oi++;
       while (ti < tList.length && tList[ti].baseStart < pos) ti++;
@@ -325,6 +327,29 @@ export function buildHunks(base, ours, theirs) {
  * 按 decisions 覆盖 conflict hunk（未决的默认 ours 并计入 pending）。
  * @param {Array<{id:number, pick:'ours'|'theirs'}>} decisions
  */
+export function chooseMerge(base, ours, theirs, picks = {}) {
+  const ctx = analyze(base, ours, theirs);
+  const chosen = new Map();
+  for (const [key, value] of Object.entries(picks || {})) {
+    const id = Number(key);
+    if (Number.isInteger(id) && (value === 'ours' || value === 'theirs' || value === 'both')) chosen.set(id, value);
+  }
+  const ranges = [];
+  let pending = 0;
+  const text = renderMerge(
+    ctx,
+    (info) => {
+      const pick = chosen.get(info.id);
+      if (!pick) pending++;
+      if (pick === 'theirs') return info.theirsContent;
+      if (pick === 'both') return info.oursContent.concat(info.theirsContent);
+      return info.oursContent;
+    },
+    (info, start, lines) => ranges.push({ id: info.id, start, end: start + lines.length, pick: chosen.get(info.id) || 'ours' }),
+  );
+  return { text, pending, ranges };
+}
+
 export function applyChoices(base, ours, theirs, decisions) {
   const ctx = analyze(base, ours, theirs);
   const picks = new Map();

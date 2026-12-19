@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { diffLines, buildHunks, applyChoices } from './src/merge-core.js';
+import { diffLines, buildHunks, applyChoices, chooseMerge } from './src/merge-core.js';
 
 /* 约定：string[] 结果 join("\n") 还原文本；尾换行 = 末位空字符串元素。 */
 const asText = (lines) => lines.join('\n');
@@ -247,4 +247,18 @@ test('本地没改、云端被改时没有冲突块（弹窗改用 diff 视图�
   const result = buildHunks(base, base, 'a\nB\nc');
   assert.deepStrictEqual(result.hunks, []);
   assert.deepStrictEqual(result.merged, ['a', 'B', 'c']);
+});
+
+test('chooseMerge 支持两者组合并给出结果行区间', () => {
+  const base = 'a\nb\nc';
+  const ours = 'a\nO\nc';
+  const theirs = 'a\nT\nc';
+  const both = chooseMerge(base, ours, theirs, { 0: 'both' });
+  assert.deepStrictEqual(both.text, ['a', 'O', 'T', 'c']);
+  assert.equal(both.pending, 0);
+  assert.deepStrictEqual(both.ranges, [{ id: 0, start: 1, end: 3, pick: 'both' }]);
+  const pending = chooseMerge(base, ours, theirs, {});
+  assert.equal(pending.pending, 1);
+  assert.deepStrictEqual(pending.ranges, [{ id: 0, start: 1, end: 2, pick: 'ours' }]);
+  assert.deepStrictEqual(chooseMerge(base, ours, theirs, { 0: 'theirs' }).text, ['a', 'T', 'c']);
 });

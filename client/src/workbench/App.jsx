@@ -6,7 +6,7 @@ import {PanelLeft,Columns2,Code2,Eye,MoreHorizontal,Download,RotateCw,Save,Check
 import {createStore,initialState,statusPresentation,OUTLINE_DRAWER_AT,outlineOpenForWidth,layoutForWidth} from './state.js';
 import {mountSession} from './session.js';
 import * as monaco from 'monaco-editor/esm/vs/editor/editor.main.js';
-import {buildHunks,applyChoices} from '../merge-core.js';
+import {buildHunks,chooseMerge,diffLines} from '../merge-core.js';
 
 const IconButton=forwardRef(function IconButton({label,children,className='',...props},ref){return <button ref={ref} type="button" className={'icon-button '+className} aria-label={label} {...props}>{children}</button>;});
 function Hint({label,children}){return <Tooltip.Root><Tooltip.Trigger asChild>{children}</Tooltip.Trigger><Tooltip.Portal><Tooltip.Content className="tooltip" sideOffset={7}>{label}</Tooltip.Content></Tooltip.Portal></Tooltip.Root>;}
@@ -21,6 +21,14 @@ function Outline({s,onPick,compact=false}){return <><div className="outline-head
 function MobileOutline({open,onOpenChange,s,onPick,returnFocus}){return <Dialog.Root open={open} onOpenChange={onOpenChange}><Dialog.Portal><Dialog.Overlay className="drawer-overlay"/><Dialog.Content className="outline-drawer" aria-describedby={undefined} onCloseAutoFocus={e=>{e.preventDefault();returnFocus?.();}}><div className="drawer-title"><Dialog.Title>文稿大纲</Dialog.Title><Dialog.Close asChild><IconButton label="关闭文稿大纲"><X size={17}/></IconButton></Dialog.Close></div><Outline s={s} compact onPick={id=>{onPick(id);onOpenChange(false);}}/></Dialog.Content></Dialog.Portal></Dialog.Root>;}
 function RecoveryBar({s,actions}){if(!s.recovery?.pending)return null;return <section className="recovery-bar" aria-label="本机草稿恢复"><AlertCircle size={16}/><div className="recovery-copy"><strong>发现未保存的本机草稿</strong><span>{s.recovery.cloudChanged?'云端内容已变化。':''}恢复前请先比对；不会自动覆盖云端。</span></div><div className="recovery-actions"><button className="text-button accent" onClick={actions.restoreDraft}>恢复草稿</button><button className="text-button" onClick={actions.downloadDraft}>下载草稿</button><button className="text-button" onClick={actions.discardDraft}>保留云端</button></div></section>;}
 let conflictSeq=0;
+function sideChangedRanges(base,side){
+ const ranges=[];let pos=0;
+ for(const run of diffLines(base,side)){
+  if(run.type==='equal')pos+=run.lines.length;
+  else if(run.type==='insert'){if(run.lines.length)ranges.push({start:pos,end:pos+run.lines.length});pos+=run.lines.length;}
+ }
+ return ranges;
+}
 function CloudDiff({base,theirs}){
  const hostRef=useRef(null),editorRef=useRef(null);
  const [sideBySide,setSideBySide]=useState(true),[changes,setChanges]=useState(null);
@@ -41,41 +49,96 @@ function CloudDiff({base,theirs}){
    <div ref={hostRef} className="conflict-diff-editor" role="group" aria-label="云端相对基线的差异"/>
   </div>;
 }
+function MergeEditor({model,actions,busy}){
+ const hunks=model.hunks;
+ const oursHostRef=useRef(null),theirsHostRef=useRef(null),resultHostRef=useRef(null),stateRef=useRef(null);
+ const [picks,setPicks]=useState({});
+ const [active,setActive]=useState(0);
+ const [manual,setManual]=useState(false);
+ const [mounted,setMounted]=useState(false);
+ useEffect(()=>{setPicks({});setActive(0);setManual(false);},[model]);
+ useEffect(()=>{
+  const id=++conflictSeq;
+  const uri=name=>monaco.Uri.parse('inmemory://wopi-merge/'+id+'/'+name);
+  const oursModel=monaco.editor.createModel(model.ours,'markdown',uri('ours.md'));
+  const theirsModel=monaco.editor.createModel(model.theirs,'markdown',uri('theirs.md'));
+  const resultModel=monaco.editor.createModel('','markdown',uri('result.md'));
+  const common={automaticLayout:true,minimap:{enabled:false},wordWrap:'on',scrollBeyondLastLine:false,fontSize:12,lineHeight:20,renderOverviewRuler:false,scrollbar:{verticalScrollbarSize:8,horizontalScrollbarSize:8},padding:{top:4,bottom:8}};
+  const ours=monaco.editor.create(oursHostRef.current,{...common,model:oursModel,readOnly:true});
+  const theirs=monaco.editor.create(theirsHostRef.current,{...common,model:theirsModel,readOnly:true});
+  const result=monaco.editor.create(resultHostRef.current,{...common,model:resultModel});
+  const decorate=(editor,ranges,className)=>editor.deltaDecorations([],ranges.map(r=>({range:new monaco.Range(r.start+1,1,Math.max(r.start+1,r.end),1),options:{isWholeLine:true,className}})));
+  const st={oursModel,theirsModel,resultModel,ours,theirs,result,decorOurs:decorate(ours,sideChangedRanges(model.base,model.ours),'merge-line-changed'),decorTheirs:decorate(theirs,sideChangedRanges(model.base,model.theirs),'merge-line-changed'),decorResult:[],ranges:[],applying:false};
+  const subscription=resultModel.onDidChangeContent(()=>{if(!st.applying)setManual(true);});
+  stateRef.current=st;setMounted(true);
+  return ()=>{subscription.dispose();ours.dispose();theirs.dispose();result.dispose();oursModel.dispose();theirsModel.dispose();resultModel.dispose();stateRef.current=null;setMounted(false);};
+ },[model]);
+ useEffect(()=>{
+  if(!mounted)return;const st=stateRef.current;if(!st||manual)return;
+  const res=chooseMerge(model.base,model.ours,model.theirs,picks);
+  st.ranges=res.ranges;
+  const top=st.result.getScrollTop();
+  st.applying=true;st.resultModel.setValue(res.text.join('\n'));st.applying=false;
+  st.result.setScrollTop(top);
+ },[picks,manual,mounted,model]);
+ useEffect(()=>{
+  if(!mounted)return;const st=stateRef.current;if(!st)return;
+  if(manual){st.decorResult=st.result.deltaDecorations(st.decorResult,[]);return;}
+  const currentId=hunks[active]?.id;
+  st.decorResult=st.result.deltaDecorations(st.decorResult,st.ranges.map(r=>({range:new monaco.Range(r.start+1,1,Math.max(r.start+1,r.end),1),options:{isWholeLine:true,className:r.id===currentId?'merge-line-active':'merge-line-changed'}})));
+ },[active,picks,manual,mounted,model,hunks]);
+ const remaining=hunks.filter(h=>!picks[h.id]).length;
+ const focus=index=>{
+  const n=hunks.length;if(!n)return;
+  const i=Math.max(0,Math.min(n-1,index));setActive(i);
+  const st=stateRef.current,r=st?.ranges.find(x=>x.id===hunks[i].id);
+  if(st&&r)st.result.revealLineInCenter(Math.max(1,r.start+1));
+ };
+ const finish=()=>{const st=stateRef.current;if(st)actions.resolveConflict(st.resultModel.getValue());};
+ const pickLabels=[['ours','采用当前'],['theirs','采用传入'],['both','两者（当前+传入）']];
+ return <>
+  <header className="merge-head">
+   <Dialog.Title>合并本地与云端内容</Dialog.Title>
+   <span className="merge-progress">第 {hunks.length?active+1:0} / {hunks.length} 处{hunks.length&&remaining?(' · 还有 '+remaining+' 处未决'):''}</span>
+   <div className="merge-nav"><button type="button" className="text-button" onClick={()=>focus(active-1)} disabled={!hunks.length}>上一处</button><button type="button" className="text-button" onClick={()=>focus(active+1)} disabled={!hunks.length}>下一处</button></div>
+   {manual&&<button type="button" className="text-button" onClick={()=>setManual(false)}>根据选择重置结果</button>}
+   <span className="merge-spacer"/>
+   <Dialog.Close asChild><button className="text-button">取消</button></Dialog.Close>
+   <button type="button" className="text-button accent" onClick={finish} disabled={busy||remaining>0}>{busy?'正在保存…':remaining>0?('还有 '+remaining+' 处未选择'):'完成合并'}</button>
+  </header>
+  <Dialog.Description className="merge-desc">{hunks.length?(manual?'已手动编辑合并结果；逐块选择已停用，可「根据选择重置结果」后继续。':'逐块选择保留当前、传入或两者；全部解决后可完成合并。合并结果仍按既有文件锁与串行保存写回。'):'两边的改动互不重叠，结果已自动合并；可直接完成。'}</Dialog.Description>
+  <div className="merge-body">
+   <div className="merge-panes">
+    <section className="merge-pane"><header><span>当前（本地）</span><span className="subtle-count">{model.ours.split('\n').length} 行</span></header><div ref={oursHostRef} className="merge-pane-host"/></section>
+    <section className="merge-pane"><header><span>传入（云端）</span><span className="subtle-count">{model.theirs.split('\n').length} 行</span></header><div ref={theirsHostRef} className="merge-pane-host"/></section>
+   </div>
+   <div className="merge-blocks">{hunks.map((h,i)=><div key={h.id} className={'merge-block'+(i===active?' is-active':'')} onClick={()=>focus(i)}>
+     <div className="merge-block-head"><span>块 {i+1} · 基线 {h.baseStart+1}{h.baseEnd>h.baseStart?'–'+h.baseEnd:''}</span>{picks[h.id]?<span className="subtle-count">{pickLabels.find(p=>p[0]===picks[h.id])[1]}</span>:<span className="conflict-hint">未选择</span>}</div>
+     <div className="merge-block-actions">{pickLabels.map(([pick,label])=><button key={pick} type="button" className="text-button" aria-pressed={picks[h.id]===pick} disabled={manual} title={manual?'已手动编辑，需先重置':label} onClick={e=>{e.stopPropagation();setPicks(old=>({...old,[h.id]:pick}));setActive(i);}}>{label}</button>)}</div>
+    </div>)}</div>
+   <section className="merge-result"><header><span>合并结果（可编辑）</span><span className="subtle-count">{manual?'手动编辑中':'随块选择更新'}</span></header><div ref={resultHostRef} className="merge-result-host"/></section>
+  </div>
+ </>;
+}
 function ConflictDialog({s,actions,returnFocus}){
  const c=s.conflict;
  const model=useMemo(()=>{if(!c)return null;const lf=t=>String(t||'').replace(/\r\n/g,'\n');const base=lf(c.base),ours=lf(c.ours),theirs=lf(c.theirs);return {base,ours,theirs,hunks:buildHunks(base,ours,theirs).hunks};},[c]);
- const [picks,setPicks]=useState({});
- useEffect(()=>{setPicks({});},[c]);
- const merged=useMemo(()=>{if(!model)return '';const decisions=model.hunks.map(h=>({id:h.id,pick:picks[h.id]||'ours'}));return applyChoices(model.base,model.ours,model.theirs,decisions).text.join('\n');},[model,picks]);
- const undecided=model?model.hunks.filter(h=>!picks[h.id]).length:0;
  const noLocalChange=!!model&&model.base===model.ours&&model.theirs!==model.ours;
- const allTheirs=()=>{if(!model)return;setPicks(Object.fromEntries(model.hunks.map(h=>[h.id,'theirs'])));};
- const allOurs=()=>{if(!model)return;setPicks(Object.fromEntries(model.hunks.map(h=>[h.id,'ours'])));};
- const save=()=>{actions.resolveConflict(merged);};
  return <Dialog.Root open={!!c} onOpenChange={open=>{if(!open)actions.closeConflict();}}>
-  <Dialog.Portal><Dialog.Overlay className="dialog-overlay"/><Dialog.Content className="confirm-dialog conflict-dialog" onCloseAutoFocus={e=>{e.preventDefault();returnFocus?.();}}>
-   <Dialog.Title>合并本地与云端内容</Dialog.Title>
-   <Dialog.Description>{model&&noLocalChange?'相对基线，本地没有新的改动；云端被外部改写成下面这样。请选择用云端内容，或明确用本地内容覆盖云端。':model&&model.hunks.length?'本地保存过的内容与云端当前内容不一致，请逐块选择保留哪一边。合并结果仍按既有文件锁与串行保存写回。':'两边的改动互不重叠，可直接合并保存。'}</Dialog.Description>
-   {noLocalChange&&<CloudDiff base={model.base} theirs={model.theirs}/>}
-   {model&&model.hunks.map(h=><div key={h.id} className="conflict-hunk">
-     <div className="conflict-hunk-head"><span>冲突块 {h.id+1}</span><span className="subtle-count">云端行 {h.baseStart+1}{h.baseEnd>h.baseStart?'–'+h.baseEnd:''}</span></div>
-     <div className="conflict-sides">
-      {[['ours','本地（恢复稿）'],['theirs','云端（当前）']].map(([key,label])=><label key={key} className={'conflict-side '+(picks[h.id]||(key==='ours'&&!picks[h.id]?'':''))}>
-        <input type="radio" name={'hunk-'+h.id} checked={picks[h.id]===key} onChange={()=>setPicks(old=>({...old,[h.id]:key}))}/><span className="conflict-side-label">{label}</span>
-        <pre className="conflict-lines">{(key==='ours'?h.ours:h.theirs).join('\n')||'(空)'}</pre>
-      </label>)}
-     </div>
-    </div>)}
-   {model&&model.hunks.length>0&&<details className="conflict-preview"><summary>预览合并结果（{merged.split('\n').length} 行）</summary><pre>{merged}</pre></details>}
-   <div className="dialog-actions">
-    {model&&model.hunks.length>0&&<><button className="text-button" onClick={allOurs}>全部保留本地</button><button className="text-button" onClick={allTheirs}>全部采用云端</button></>}
-    <span className="conflict-spacer"/>{undecided>0&&<span className="conflict-hint">还有 {undecided} 处未选择</span>}
-    <Dialog.Close asChild><button className="text-button">取消</button></Dialog.Close>
-    {noLocalChange?<><button className="text-button" onClick={()=>{actions.closeConflict();actions.resolveBlocked();}}>用云端内容</button><button className="text-button accent" onClick={()=>actions.resolveConflict(model.ours)} disabled={s.conflictBusy}>{s.conflictBusy?'正在保存…':'用本地内容覆盖云端'}</button></>
-     :<button className="text-button accent" onClick={save} disabled={s.conflictBusy||undecided>0}>{s.conflictBusy?'正在保存…':'合并并保存'}</button>}
-   </div>
-  </Dialog.Content></Dialog.Portal>
- </Dialog.Root>;
+  <Dialog.Portal><Dialog.Overlay className="dialog-overlay"/>
+   <Dialog.Content className="merge-dialog" onCloseAutoFocus={e=>{e.preventDefault();returnFocus?.();}}>
+    {model&&noLocalChange?<>
+     <header className="merge-head">
+      <Dialog.Title>合并本地与云端内容</Dialog.Title>
+      <span className="merge-spacer"/>
+      <Dialog.Close asChild><button className="text-button">取消</button></Dialog.Close>
+      <button type="button" className="text-button" onClick={()=>{actions.closeConflict();actions.resolveBlocked();}}>用云端内容</button>
+      <button type="button" className="text-button accent" onClick={()=>actions.resolveConflict(model.ours)} disabled={s.conflictBusy}>{s.conflictBusy?'正在保存…':'用本地内容覆盖云端'}</button>
+     </header>
+     <Dialog.Description className="merge-desc">相对基线，本地没有新的改动；云端被外部改写成下面这样。请选择用云端内容，或明确用本地内容覆盖云端。</Dialog.Description>
+     <div className="merge-body merge-body-simple"><CloudDiff base={model.base} theirs={model.theirs}/></div>
+    </>:model?<MergeEditor model={model} actions={actions} busy={s.conflictBusy}/>:null}
+   </Dialog.Content></Dialog.Portal></Dialog.Root>;
 }
 function StatusBar({s}){return <footer className="statusbar"><div className="cursor-meta"><span>Ln {s.cursor.line}, Col {s.cursor.column}</span>{s.cursor.selected>0&&<span>选中 {s.cursor.selected}</span>}</div><span className="status-notice" role="status" aria-live="polite" title={s.notice}>{s.demo?'交互预览 · 不连接或写入文件':s.notice}</span><div className="document-meta">{s.duration!==null&&<span className="preview-time" title="最近一次预览渲染耗时">{Math.round(s.duration)} ms</span>}<span>UTF-8</span><span>{s.eol}</span><span>Markdown</span></div></footer>;}
 function ReloadDialog({open,onOpenChange,actions,returnFocus}){return <Dialog.Root open={open} onOpenChange={onOpenChange}><Dialog.Portal><Dialog.Overlay className="dialog-overlay"/><Dialog.Content className="confirm-dialog" onCloseAutoFocus={e=>{e.preventDefault();returnFocus?.();}}><Dialog.Title>重新加载文稿？</Dialog.Title><Dialog.Description>当前可能有尚未保存的修改或本机草稿。建议先下载副本，重新加载不会保证这些修改已经写入云端。</Dialog.Description><div className="dialog-actions"><button className="text-button" onClick={()=>actions.download()}>下载当前副本</button><Dialog.Close asChild><button className="text-button">取消</button></Dialog.Close><button className="text-button accent" onClick={()=>actions.reload()}>继续重新加载</button></div></Dialog.Content></Dialog.Portal></Dialog.Root>;}
