@@ -29,26 +29,6 @@ function sideChangedRanges(base,side){
  }
  return ranges;
 }
-function CloudDiff({base,theirs}){
- const hostRef=useRef(null),editorRef=useRef(null);
- const [sideBySide,setSideBySide]=useState(true),[changes,setChanges]=useState(null);
- useEffect(()=>{
-  const host=hostRef.current;if(!host)return;
-  const id=++conflictSeq;
-  const original=monaco.editor.createModel(base,'markdown',monaco.Uri.parse('inmemory://wopi-conflict/'+id+'/base.md'));
-  const modified=monaco.editor.createModel(theirs,'markdown',monaco.Uri.parse('inmemory://wopi-conflict/'+id+'/cloud.md'));
-  const editor=monaco.editor.createDiffEditor(host,{readOnly:true,originalEditable:false,automaticLayout:true,minimap:{enabled:false},wordWrap:'on',scrollBeyondLastLine:false,renderOverviewRuler:false,ignoreTrimWhitespace:false,fontSize:12,lineHeight:20,padding:{top:6,bottom:6}});
-  editor.setModel({original,modified});
-  editorRef.current=editor;
-  const subscription=editor.onDidUpdateDiff(()=>{if(editorRef.current===editor)setChanges((editor.getLineChanges()||[]).length);});
-  return ()=>{subscription.dispose();editor.dispose();original.dispose();modified.dispose();editorRef.current=null;};
- },[base,theirs]);
- useEffect(()=>{editorRef.current?.updateOptions({renderSideBySide:sideBySide});},[sideBySide]);
- return <div className="conflict-cloud">
-   <div className="conflict-hunk-head"><span>云端改动（基线 → 当前云端）</span><span className="conflict-cloud-tools"><span className="subtle-count">{changes===null?'正在比较…':changes+' 处差异'}</span><button type="button" className="text-button" onClick={()=>setSideBySide(v=>!v)}>{sideBySide?'行内对比':'并排对比'}</button></span></div>
-   <div ref={hostRef} className="conflict-diff-editor" role="group" aria-label="云端相对基线的差异"/>
-  </div>;
-}
 function MergeEditor({model,actions,busy}){
  const hunks=model.hunks;
  const oursHostRef=useRef(null),theirsHostRef=useRef(null),resultHostRef=useRef(null),stateRef=useRef(null);
@@ -95,6 +75,7 @@ function MergeEditor({model,actions,busy}){
   if(st&&r)st.result.revealLineInCenter(Math.max(1,r.start+1));
  };
  const finish=()=>{const st=stateRef.current;if(st)actions.resolveConflict(st.resultModel.getValue());};
+ const cloudOnly=model.base===model.ours&&model.theirs!==model.ours;
  const pickLabels=[['ours','采用当前'],['theirs','采用传入'],['both','两者（当前+传入）']];
  return <>
   <header className="merge-head">
@@ -103,10 +84,11 @@ function MergeEditor({model,actions,busy}){
    <div className="merge-nav"><button type="button" className="text-button" onClick={()=>focus(active-1)} disabled={!hunks.length}>上一处</button><button type="button" className="text-button" onClick={()=>focus(active+1)} disabled={!hunks.length}>下一处</button></div>
    {manual&&<button type="button" className="text-button" onClick={()=>setManual(false)}>根据选择重置结果</button>}
    <span className="merge-spacer"/>
+   {cloudOnly&&<><button type="button" className="text-button" onClick={()=>{actions.closeConflict();actions.resolveBlocked();}}>用云端内容</button><button type="button" className="text-button" onClick={()=>actions.resolveConflict(model.ours)} disabled={busy}>用本地内容覆盖云端</button></>}
    <Dialog.Close asChild><button className="text-button">取消</button></Dialog.Close>
    <button type="button" className="text-button accent" onClick={finish} disabled={busy||remaining>0}>{busy?'正在保存…':remaining>0?('还有 '+remaining+' 处未选择'):'完成合并'}</button>
   </header>
-  <Dialog.Description className="merge-desc">{hunks.length?(manual?'已手动编辑合并结果；逐块选择已停用，可「根据选择重置结果」后继续。':'逐块选择保留当前、传入或两者；全部解决后可完成合并。合并结果仍按既有文件锁与串行保存写回。'):'两边的改动互不重叠，结果已自动合并；可直接完成。'}</Dialog.Description>
+  <Dialog.Description className="merge-desc">{hunks.length?(manual?'已手动编辑合并结果；逐块选择已停用，可「根据选择重置结果」后继续。':'逐块选择保留当前、传入或两者；全部解决后可完成合并。合并结果仍按既有文件锁与串行保存写回。'):'本地相对基线没有改动，是云端被外部改写。当前（本地）、传入（云端）与合并结果都已列出，结果默认采用云端内容；可直接完成，或用本地内容覆盖云端。'}</Dialog.Description>
   <div className="merge-body">
    <div className="merge-panes">
     <section className="merge-pane"><header><span>当前（本地）</span><span className="subtle-count">{model.ours.split('\n').length} 行</span></header><div ref={oursHostRef} className="merge-pane-host"/></section>
@@ -123,21 +105,10 @@ function MergeEditor({model,actions,busy}){
 function ConflictDialog({s,actions,returnFocus}){
  const c=s.conflict;
  const model=useMemo(()=>{if(!c)return null;const lf=t=>String(t||'').replace(/\r\n/g,'\n');const base=lf(c.base),ours=lf(c.ours),theirs=lf(c.theirs);return {base,ours,theirs,hunks:buildHunks(base,ours,theirs).hunks};},[c]);
- const noLocalChange=!!model&&model.base===model.ours&&model.theirs!==model.ours;
  return <Dialog.Root open={!!c} onOpenChange={open=>{if(!open)actions.closeConflict();}}>
   <Dialog.Portal><Dialog.Overlay className="dialog-overlay"/>
    <Dialog.Content className="merge-dialog" onCloseAutoFocus={e=>{e.preventDefault();returnFocus?.();}}>
-    {model&&noLocalChange?<>
-     <header className="merge-head">
-      <Dialog.Title>合并本地与云端内容</Dialog.Title>
-      <span className="merge-spacer"/>
-      <Dialog.Close asChild><button className="text-button">取消</button></Dialog.Close>
-      <button type="button" className="text-button" onClick={()=>{actions.closeConflict();actions.resolveBlocked();}}>用云端内容</button>
-      <button type="button" className="text-button accent" onClick={()=>actions.resolveConflict(model.ours)} disabled={s.conflictBusy}>{s.conflictBusy?'正在保存…':'用本地内容覆盖云端'}</button>
-     </header>
-     <Dialog.Description className="merge-desc">相对基线，本地没有新的改动；云端被外部改写成下面这样。请选择用云端内容，或明确用本地内容覆盖云端。</Dialog.Description>
-     <div className="merge-body merge-body-simple"><CloudDiff base={model.base} theirs={model.theirs}/></div>
-    </>:model?<MergeEditor model={model} actions={actions} busy={s.conflictBusy}/>:null}
+    {model?<MergeEditor model={model} actions={actions} busy={s.conflictBusy}/>:null}
    </Dialog.Content></Dialog.Portal></Dialog.Root>;
 }
 function StatusBar({s}){return <footer className="statusbar"><div className="cursor-meta"><span>Ln {s.cursor.line}, Col {s.cursor.column}</span>{s.cursor.selected>0&&<span>选中 {s.cursor.selected}</span>}</div><span className="status-notice" role="status" aria-live="polite" title={s.notice}>{s.demo?'交互预览 · 不连接或写入文件':s.notice}</span><div className="document-meta">{s.duration!==null&&<span className="preview-time" title="最近一次预览渲染耗时">{Math.round(s.duration)} ms</span>}<span>UTF-8</span><span>{s.eol}</span><span>Markdown</span></div></footer>;}
