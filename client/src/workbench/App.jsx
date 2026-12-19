@@ -5,7 +5,7 @@ import * as Tooltip from '@radix-ui/react-tooltip';
 import {PanelLeft,Columns2,Code2,Eye,MoreHorizontal,Download,RotateCw,Save,Check,WrapText,Link2,Users,FileText,ListTree,Search,ArrowUpRight,X,AlertCircle,LoaderCircle} from 'lucide-react';
 import {createStore,initialState,statusPresentation,OUTLINE_DRAWER_AT,outlineOpenForWidth,layoutForWidth} from './state.js';
 import {mountSession} from './session.js';
-import {buildHunks,applyChoices} from '../merge-core.js';
+import {buildHunks,applyChoices,diffForDisplay} from '../merge-core.js';
 
 const IconButton=forwardRef(function IconButton({label,children,className='',...props},ref){return <button ref={ref} type="button" className={'icon-button '+className} aria-label={label} {...props}>{children}</button>;});
 function Hint({label,children}){return <Tooltip.Root><Tooltip.Trigger asChild>{children}</Tooltip.Trigger><Tooltip.Portal><Tooltip.Content className="tooltip" sideOffset={7}>{label}</Tooltip.Content></Tooltip.Portal></Tooltip.Root>;}
@@ -27,13 +27,23 @@ function ConflictDialog({s,actions,returnFocus}){
  const merged=useMemo(()=>{if(!model)return '';const decisions=model.hunks.map(h=>({id:h.id,pick:picks[h.id]||'ours'}));return applyChoices(model.base,model.ours,model.theirs,decisions).text.join('\n');},[model,picks]);
  const undecided=model?model.hunks.filter(h=>!picks[h.id]).length:0;
  const noLocalChange=!!model&&model.base===model.ours&&model.theirs!==model.ours;
+ const cloudDiff=useMemo(()=>{
+  if(!model||model.base!==model.ours||model.theirs===model.ours)return null;
+  const counts={add:0,del:0};
+  const lines=diffForDisplay(model.base,model.theirs).map((row,i)=>{if(row.kind==='insert')counts.add++;else if(row.kind==='delete')counts.del++;return <span key={i} className={'diff-line diff-'+row.kind}>{row.kind==='insert'?'+ ':row.kind==='delete'?'− ':'  '}{row.text||' '}</span>;});
+  return {counts,lines};
+ },[model]);
  const allTheirs=()=>{if(!model)return;setPicks(Object.fromEntries(model.hunks.map(h=>[h.id,'theirs'])));};
  const allOurs=()=>{if(!model)return;setPicks(Object.fromEntries(model.hunks.map(h=>[h.id,'ours'])));};
  const save=()=>{actions.resolveConflict(merged);};
  return <Dialog.Root open={!!c} onOpenChange={open=>{if(!open)actions.closeConflict();}}>
   <Dialog.Portal><Dialog.Overlay className="dialog-overlay"/><Dialog.Content className="confirm-dialog conflict-dialog" onCloseAutoFocus={e=>{e.preventDefault();returnFocus?.();}}>
    <Dialog.Title>合并本地与云端内容</Dialog.Title>
-   <Dialog.Description>{model&&noLocalChange?'相对上次基线，本地没有新的改动；是云端在你之外被改写了。请选择用云端内容，或明确用本地内容覆盖云端。':model&&model.hunks.length?'本地保存过的内容与云端当前内容不一致，请逐块选择保留哪一边。合并结果仍按既有文件锁与串行保存写回。':'两边的改动互不重叠，可直接合并保存。'}</Dialog.Description>
+   <Dialog.Description>{model&&noLocalChange?'相对基线，本地没有新的改动；云端被外部改写成下面这样。请选择用云端内容，或明确用本地内容覆盖云端。':model&&model.hunks.length?'本地保存过的内容与云端当前内容不一致，请逐块选择保留哪一边。合并结果仍按既有文件锁与串行保存写回。':'两边的改动互不重叠，可直接合并保存。'}</Dialog.Description>
+   {cloudDiff&&<div className="conflict-hunk conflict-cloud">
+     <div className="conflict-hunk-head"><span>云端改动（基线 → 当前云端）</span><span className="subtle-count">{cloudDiff.counts.del} 行删除 · {cloudDiff.counts.add} 行新增</span></div>
+     <pre className="conflict-lines conflict-diff">{cloudDiff.lines}</pre>
+    </div>}
    {model&&model.hunks.map(h=><div key={h.id} className="conflict-hunk">
      <div className="conflict-hunk-head"><span>冲突块 {h.id+1}</span><span className="subtle-count">云端行 {h.baseStart+1}{h.baseEnd>h.baseStart?'–'+h.baseEnd:''}</span></div>
      <div className="conflict-sides">
