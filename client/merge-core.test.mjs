@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { diffLines, diffForDisplay, buildHunks, applyChoices } from './src/merge-core.js';
+import { diffLines, buildHunks, applyChoices } from './src/merge-core.js';
 
 /* 约定：string[] 结果 join("\n") 还原文本；尾换行 = 末位空字符串元素。 */
 const asText = (lines) => lines.join('\n');
@@ -242,29 +242,9 @@ test('CRLF 与 LF 文档共用同一行级合并，CRLF 的 \r 原样保留', ()
   const same = applyChoices('a\r\nb\r\nc', 'a\r\nb\r\nOURS', 'a\r\nb\r\nTHEIRS', [{ id: 0, pick: 'theirs' }]);
   assert.deepStrictEqual(same, { text: ['a\r', 'b\r', 'THEIRS'], pending: 0 });
 });
-test('本地没改、云端被改：没有冲突块，但 base→theirs 差异可用来展示', () => {
+test('本地没改、云端被改时没有冲突块（弹窗改用 diff 视图展示云端改动）', () => {
   const base = 'a\nb\nc';
-  assert.deepStrictEqual(buildHunks(base, base, 'a\nB\nc').hunks, []);
-  assert.deepStrictEqual(diffForDisplay(base, 'a\nB\nc'), [
-    { kind: 'equal', text: 'a' },
-    { kind: 'delete', text: 'b' },
-    { kind: 'insert', text: 'B' },
-    { kind: 'equal', text: 'c' },
-  ]);
-  assert.deepStrictEqual(diffForDisplay('same', 'same'), [{ kind: 'gap', text: '云端内容与基线相同' }]);
-});
-
-test('云端改动展示折叠远处未改动的行，只留改动附近上下文', () => {
-  const base = Array.from({ length: 10 }, (_, i) => 'l' + i).join('\n');
-  const lines = base.split('\n');
-  lines[8] = 'X';
-  const rows = diffForDisplay(base, lines.join('\n'), 1);
-  assert.equal(rows[0].kind, 'gap');
-  assert.match(rows[0].text, /7 行未改动/);
-  assert.deepStrictEqual(rows.slice(1), [
-    { kind: 'equal', text: 'l7' },
-    { kind: 'delete', text: 'l8' },
-    { kind: 'insert', text: 'X' },
-    { kind: 'equal', text: 'l9' },
-  ]);
+  const result = buildHunks(base, base, 'a\nB\nc');
+  assert.deepStrictEqual(result.hunks, []);
+  assert.deepStrictEqual(result.merged, ['a', 'B', 'c']);
 });

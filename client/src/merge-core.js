@@ -84,32 +84,6 @@ export function diffLines(aText, bText) {
   return out;
 }
 
-/**
- * 把 diffLines 的结果展平成「带符号的行」，供冲突弹窗在“本地没改、云端被改”时
- * 直接展示云端相对基线的改动。改动行前后各保留 context 行上下文，其余等值行折叠
- * 成一条 gap 提示，避免整篇文档铺满弹窗。
- * @returns {Array<{kind:'equal'|'insert'|'delete'|'gap', text:string}>}
- */
-export function diffForDisplay(aText, bText, context = 3) {
-  const rows = [];
-  for (const run of diffLines(aText, bText)) for (const line of run.lines) rows.push({ kind: run.type, text: line });
-  const changed = rows.map((row, i) => (row.kind === 'equal' ? -1 : i)).filter((i) => i >= 0);
-  if (!changed.length) return [{ kind: 'gap', text: '云端内容与基线相同' }];
-  const keep = new Uint8Array(rows.length);
-  for (const i of changed) {
-    for (let j = Math.max(0, i - context); j <= Math.min(rows.length - 1, i + context); j++) keep[j] = 1;
-  }
-  const out = [];
-  let skipped = 0;
-  for (let i = 0; i < rows.length; i++) {
-    if (!keep[i]) { skipped++; continue; }
-    if (skipped) { out.push({ kind: 'gap', text: '… ' + skipped + ' 行未改动' }); skipped = 0; }
-    out.push(rows[i]);
-  }
-  if (skipped) out.push({ kind: 'gap', text: '… ' + skipped + ' 行未改动' });
-  return out;
-}
-
 /* ------------------------------------------------------------------ *
  * 内部：把一侧的相对 base 改动表示成「段」[baseStart, baseEnd) → lines
  * baseEnd === baseStart 表示纯插入（插入点）。

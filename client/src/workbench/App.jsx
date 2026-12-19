@@ -5,7 +5,8 @@ import * as Tooltip from '@radix-ui/react-tooltip';
 import {PanelLeft,Columns2,Code2,Eye,MoreHorizontal,Download,RotateCw,Save,Check,WrapText,Link2,Users,FileText,ListTree,Search,ArrowUpRight,X,AlertCircle,LoaderCircle} from 'lucide-react';
 import {createStore,initialState,statusPresentation,OUTLINE_DRAWER_AT,outlineOpenForWidth,layoutForWidth} from './state.js';
 import {mountSession} from './session.js';
-import {buildHunks,applyChoices,diffForDisplay} from '../merge-core.js';
+import * as monaco from 'monaco-editor/esm/vs/editor/editor.main.js';
+import {buildHunks,applyChoices} from '../merge-core.js';
 
 const IconButton=forwardRef(function IconButton({label,children,className='',...props},ref){return <button ref={ref} type="button" className={'icon-button '+className} aria-label={label} {...props}>{children}</button>;});
 function Hint({label,children}){return <Tooltip.Root><Tooltip.Trigger asChild>{children}</Tooltip.Trigger><Tooltip.Portal><Tooltip.Content className="tooltip" sideOffset={7}>{label}</Tooltip.Content></Tooltip.Portal></Tooltip.Root>;}
@@ -19,6 +20,27 @@ function Toolbar({s,actions,outlineOpen,setOutlineOpen,layout,setLayout,onReload
 function Outline({s,onPick,compact=false}){return <><div className="outline-heading"><span>文稿大纲</span>{!compact&&<span className="subtle-count">{s.headings.length}</span>}</div><nav className="outline-list" aria-label="文稿标题">{s.headings.length?s.headings.map(h=><button key={h.id} type="button" className={'outline-item '+(s.activeHeading===h.id?'current':'')} aria-current={s.activeHeading===h.id?'location':undefined} title={h.text} style={{paddingLeft:14+(h.level-1)*12}} onClick={()=>onPick(h.id)}>{h.text||'未命名标题'}</button>):<p className="outline-empty">文稿中的标题会显示在这里</p>}</nav></>;}
 function MobileOutline({open,onOpenChange,s,onPick,returnFocus}){return <Dialog.Root open={open} onOpenChange={onOpenChange}><Dialog.Portal><Dialog.Overlay className="drawer-overlay"/><Dialog.Content className="outline-drawer" aria-describedby={undefined} onCloseAutoFocus={e=>{e.preventDefault();returnFocus?.();}}><div className="drawer-title"><Dialog.Title>文稿大纲</Dialog.Title><Dialog.Close asChild><IconButton label="关闭文稿大纲"><X size={17}/></IconButton></Dialog.Close></div><Outline s={s} compact onPick={id=>{onPick(id);onOpenChange(false);}}/></Dialog.Content></Dialog.Portal></Dialog.Root>;}
 function RecoveryBar({s,actions}){if(!s.recovery?.pending)return null;return <section className="recovery-bar" aria-label="本机草稿恢复"><AlertCircle size={16}/><div className="recovery-copy"><strong>发现未保存的本机草稿</strong><span>{s.recovery.cloudChanged?'云端内容已变化。':''}恢复前请先比对；不会自动覆盖云端。</span></div><div className="recovery-actions"><button className="text-button accent" onClick={actions.restoreDraft}>恢复草稿</button><button className="text-button" onClick={actions.downloadDraft}>下载草稿</button><button className="text-button" onClick={actions.discardDraft}>保留云端</button></div></section>;}
+let conflictSeq=0;
+function CloudDiff({base,theirs}){
+ const hostRef=useRef(null),editorRef=useRef(null);
+ const [sideBySide,setSideBySide]=useState(true),[changes,setChanges]=useState(null);
+ useEffect(()=>{
+  const host=hostRef.current;if(!host)return;
+  const id=++conflictSeq;
+  const original=monaco.editor.createModel(base,'markdown',monaco.Uri.parse('inmemory://wopi-conflict/'+id+'/base.md'));
+  const modified=monaco.editor.createModel(theirs,'markdown',monaco.Uri.parse('inmemory://wopi-conflict/'+id+'/cloud.md'));
+  const editor=monaco.editor.createDiffEditor(host,{readOnly:true,originalEditable:false,automaticLayout:true,minimap:{enabled:false},wordWrap:'on',scrollBeyondLastLine:false,renderOverviewRuler:false,ignoreTrimWhitespace:false,fontSize:12,lineHeight:20,padding:{top:6,bottom:6}});
+  editor.setModel({original,modified});
+  editorRef.current=editor;
+  const subscription=editor.onDidUpdateDiff(()=>{if(editorRef.current===editor)setChanges((editor.getLineChanges()||[]).length);});
+  return ()=>{subscription.dispose();editor.dispose();original.dispose();modified.dispose();editorRef.current=null;};
+ },[base,theirs]);
+ useEffect(()=>{editorRef.current?.updateOptions({renderSideBySide:sideBySide});},[sideBySide]);
+ return <div className="conflict-cloud">
+   <div className="conflict-hunk-head"><span>云端改动（基线 → 当前云端）</span><span className="conflict-cloud-tools"><span className="subtle-count">{changes===null?'正在比较…':changes+' 处差异'}</span><button type="button" className="text-button" onClick={()=>setSideBySide(v=>!v)}>{sideBySide?'行内对比':'并排对比'}</button></span></div>
+   <div ref={hostRef} className="conflict-diff-editor" role="group" aria-label="云端相对基线的差异"/>
+  </div>;
+}
 function ConflictDialog({s,actions,returnFocus}){
  const c=s.conflict;
  const model=useMemo(()=>{if(!c)return null;const lf=t=>String(t||'').replace(/\r\n/g,'\n');const base=lf(c.base),ours=lf(c.ours),theirs=lf(c.theirs);return {base,ours,theirs,hunks:buildHunks(base,ours,theirs).hunks};},[c]);
@@ -27,12 +49,6 @@ function ConflictDialog({s,actions,returnFocus}){
  const merged=useMemo(()=>{if(!model)return '';const decisions=model.hunks.map(h=>({id:h.id,pick:picks[h.id]||'ours'}));return applyChoices(model.base,model.ours,model.theirs,decisions).text.join('\n');},[model,picks]);
  const undecided=model?model.hunks.filter(h=>!picks[h.id]).length:0;
  const noLocalChange=!!model&&model.base===model.ours&&model.theirs!==model.ours;
- const cloudDiff=useMemo(()=>{
-  if(!model||model.base!==model.ours||model.theirs===model.ours)return null;
-  const counts={add:0,del:0};
-  const lines=diffForDisplay(model.base,model.theirs).map((row,i)=>{if(row.kind==='insert')counts.add++;else if(row.kind==='delete')counts.del++;return <span key={i} className={'diff-line diff-'+row.kind}>{row.kind==='insert'?'+ ':row.kind==='delete'?'− ':'  '}{row.text||' '}</span>;});
-  return {counts,lines};
- },[model]);
  const allTheirs=()=>{if(!model)return;setPicks(Object.fromEntries(model.hunks.map(h=>[h.id,'theirs'])));};
  const allOurs=()=>{if(!model)return;setPicks(Object.fromEntries(model.hunks.map(h=>[h.id,'ours'])));};
  const save=()=>{actions.resolveConflict(merged);};
@@ -40,10 +56,7 @@ function ConflictDialog({s,actions,returnFocus}){
   <Dialog.Portal><Dialog.Overlay className="dialog-overlay"/><Dialog.Content className="confirm-dialog conflict-dialog" onCloseAutoFocus={e=>{e.preventDefault();returnFocus?.();}}>
    <Dialog.Title>合并本地与云端内容</Dialog.Title>
    <Dialog.Description>{model&&noLocalChange?'相对基线，本地没有新的改动；云端被外部改写成下面这样。请选择用云端内容，或明确用本地内容覆盖云端。':model&&model.hunks.length?'本地保存过的内容与云端当前内容不一致，请逐块选择保留哪一边。合并结果仍按既有文件锁与串行保存写回。':'两边的改动互不重叠，可直接合并保存。'}</Dialog.Description>
-   {cloudDiff&&<div className="conflict-hunk conflict-cloud">
-     <div className="conflict-hunk-head"><span>云端改动（基线 → 当前云端）</span><span className="subtle-count">{cloudDiff.counts.del} 行删除 · {cloudDiff.counts.add} 行新增</span></div>
-     <pre className="conflict-lines conflict-diff">{cloudDiff.lines}</pre>
-    </div>}
+   {noLocalChange&&<CloudDiff base={model.base} theirs={model.theirs}/>}
    {model&&model.hunks.map(h=><div key={h.id} className="conflict-hunk">
      <div className="conflict-hunk-head"><span>冲突块 {h.id+1}</span><span className="subtle-count">云端行 {h.baseStart+1}{h.baseEnd>h.baseStart?'–'+h.baseEnd:''}</span></div>
      <div className="conflict-sides">
