@@ -50,7 +50,7 @@ const stripPrefix = pathname => {
 const ALLOWED_ORIGINS_RAW = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
 const ALLOWED_ORIGINS = new Set(ALLOWED_ORIGINS_RAW.map(originOf).filter(Boolean));
 ALLOWED_ORIGINS_RAW.forEach((raw, i) => { if (!ALLOWED_ORIGINS.has(originOf(raw))) console.warn('ALLOWED_ORIGINS 条目无法解析为 origin，已忽略: ' + raw); });
-const STATIC_DIR = path.join(__dirname, 'static');
+const STATIC_DIR = path.resolve(process.env.STATIC_DIR || path.join(__dirname, 'static'));
 const MOCK_FILE = process.env.MOCK_FILE || path.join(__dirname, 'mock-data.md');
 // MOCK host keeps one in-memory lock so the self-test can exercise the real lock lifecycle.
 let mockLock = '';
@@ -215,18 +215,60 @@ const MIME = {
   '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.eot': 'application/vnd.ms-fontobject', '.map': 'application/json',
 };
 
-function serveStatic(res, pathname) {
+// Vite 把内容哈希放在扩展名前（index-C1ipb469.js、KaTeX_Main-Bold-waoOVXN0.ttf），
+// 且哈希本身可能含 '-'/'_'（htmlMode-CG3-8vxd.js），所以只认 assets/ 下文件名末尾
+// 8 位 base64url 形态的哈希段。命中即可长期强缓存；其余静态文件每次校验。
+const HASHED_ASSET_RE = /^.+-[A-Za-z0-9_-]{8}$/;
+function isHashedAsset(rel) {
+  const norm = rel.split(path.sep).join('/');
+  const prefix = 'workbench/assets/';
+  if (!norm.startsWith(prefix)) return false;
+  const base = norm.slice(prefix.length);
+  if (!base || base.includes('/')) return false;
+  const ext = path.extname(base);
+  if (!ext) return false;
+  return HASHED_ASSET_RE.test(base.slice(0, -ext.length));
+}
+function etagMatches(header, etag) {
+  const weak = (v) => String(v).trim().replace(/^W\//, '');
+  const target = weak(etag);
+  return String(header).split(',').some((v) => {
+    const candidate = v.trim();
+    return candidate === '*' || weak(candidate) === target;
+  });
+}
+function isNotModified(req, etag, mtimeMs) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+  const inm = req.headers['if-none-match'];
+  if (inm !== undefined) return etagMatches(inm, etag);
+  const ims = req.headers['if-modified-since'];
+  if (!ims) return false;
+  const since = Date.parse(ims);
+  return Number.isFinite(since) && Math.floor(mtimeMs / 1000) * 1000 <= since;
+}
+function serveStatic(req, res, pathname) {
   const rel = decodeURIComponent(pathname.replace(/^\/static\//, ''));
   const full = path.resolve(STATIC_DIR, rel);
   if (full !== STATIC_DIR && !full.startsWith(STATIC_DIR + path.sep)) return void log(null, 'GET', pathname, send(res, 403, { ok: false }));
   fs.stat(full, (err, st) => {
     if (err || !st.isFile()) return void log(null, 'GET', pathname, send(res, 404, { ok: false }));
     const ext = path.extname(full).toLowerCase();
+    const cacheControl = isHashedAsset(rel) ? 'public, max-age=31536000, immutable' : 'no-cache';
+    const etag = 'W/"' + st.size + '-' + Math.trunc(st.mtimeMs) + '"';
+    const lastModified = st.mtime.toUTCString();
+    if (isNotModified(req, etag, st.mtimeMs)) {
+      res.writeHead(304, { 'Cache-Control': cacheControl, 'ETag': etag, 'Last-Modified': lastModified });
+      res.end();
+      return void log(null, 'GET', pathname, 304);
+    }
     res.writeHead(200, {
       'Content-Type': MIME[ext] || 'application/octet-stream',
       'Content-Length': st.size,
-      'Cache-Control': 'no-cache',
+      'Cache-Control': cacheControl,
+      'ETag': etag,
+      'Last-Modified': lastModified,
     });
+    if (req.method === 'HEAD') return void res.end();
     fs.createReadStream(full).pipe(res);
   });
 }
@@ -342,7 +384,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/wopi/edit' && (req.method === 'POST' || req.method === 'GET')) return await handleShim(req, res, u);
     if (p.startsWith('/api/')) return await handleApi(req, res, u);
     if (MOCK && p.startsWith('/mock/')) return await handleMock(req, res, u);
-    if (p.startsWith('/static/')) return serveStatic(res, p);
+    if (p.startsWith('/static/')) return serveStatic(req, res, p);
     return void log(null, req.method, p, send(res, 404, { ok: false }));
   } catch (e) {
     const status = (e && e.code === 413) ? 413 : (e && e.status) || 500;
