@@ -35,7 +35,10 @@ function ConflictBody({model,actions,busy}){
   const common={automaticLayout:true,minimap:{enabled:false},wordWrap:'on',scrollBeyondLastLine:false,fontSize:12,lineHeight:20,renderOverviewRuler:false,ignoreTrimWhitespace:false,padding:{top:6,bottom:8}};
   const diff=monaco.editor.createDiffEditor(diffHostRef.current,{...common,readOnly:true,originalEditable:false,renderSideBySide:true});
   diff.setModel({original:oursModel,modified:theirsModel});
-  const result=monaco.editor.create(resultHostRef.current,{...common,model:resultModel});
+  const result=monaco.editor.create(resultHostRef.current,{...common,model:resultModel,ariaLabel:'合并结果',fontSize:13,lineHeight:21});
+  result.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyZ,()=>result.trigger('keyboard','undo',null));
+  result.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyMod.Shift|monaco.KeyCode.KeyZ,()=>result.trigger('keyboard','redo',null));
+  result.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyY,()=>result.trigger('keyboard','redo',null));
   const st={diff,result,oursModel,theirsModel,resultModel,applying:false};
   const subDiff=diff.onDidUpdateDiff(()=>{if(stateRef.current===st)setChanges((diff.getLineChanges()||[]).length);});
   const subResult=resultModel.onDidChangeContent(()=>{if(!st.applying)setManual(true);});
@@ -43,7 +46,9 @@ function ConflictBody({model,actions,busy}){
   return ()=>{subDiff.dispose();subResult.dispose();diff.dispose();result.dispose();oursModel.dispose();theirsModel.dispose();resultModel.dispose();stateRef.current=null;setMounted(false);};
  },[model]);
  useEffect(()=>{stateRef.current?.diff?.updateOptions({renderSideBySide:sideBySide});},[sideBySide]);
- const setText=text=>{const st=stateRef.current;if(!st)return;st.applying=true;st.resultModel.setValue(text);st.applying=false;setManual(false);};
+ const setText=text=>{const st=stateRef.current;if(!st)return;st.applying=true;st.result.pushUndoStop();st.result.executeEdits('conflict-fill',[{range:st.resultModel.getFullModelRange(),text,forceMoveMarkers:true}]);st.result.pushUndoStop();st.applying=false;setManual(false);};
+ const undo=()=>stateRef.current?.result.trigger('toolbar','undo',null);
+ const redo=()=>stateRef.current?.result.trigger('toolbar','redo',null);
  const finish=()=>{const st=stateRef.current;if(st)actions.resolveConflict(st.resultModel.getValue());};
  const cloudOnly=model.base===model.ours&&model.theirs!==model.ours;
  return <>
@@ -66,7 +71,7 @@ function ConflictBody({model,actions,busy}){
     <span className="subtle-count">{manual?'合并结果已手动编辑':'合并结果可编辑'}</span>
    </div>
    <section className="merge-result">
-    <header><span>合并结果（可编辑）</span><span className="subtle-count">{manual?'手动编辑中':'使用上方按钮或直接编辑'}</span></header>
+    <header><span>合并结果（可编辑）</span><span className="merge-result-tools"><button type="button" className="text-button" onClick={undo} title="撤销 Ctrl+Z">撤销</button><button type="button" className="text-button" onClick={redo} title="重做 Ctrl+Shift+Z / Ctrl+Y">重做</button><span className="subtle-count">{manual?'手动编辑中 · Ctrl+Z 撤销':'可直接编辑 · Ctrl+Z 撤销'}</span></span></header>
     <div ref={resultHostRef} className="merge-result-host"/>
    </section>
   </div>
