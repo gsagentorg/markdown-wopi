@@ -36,7 +36,7 @@ function hunkSideRanges(base,side,hunks){
   });
   if(!rel.length)return null;
   const s0=Math.min(...rel.map(s=>s.s0)),s1=Math.max(...rel.map(s=>s.s1));
-  return {startLine:s0+1,endLine:Math.max(s0,s1)+1};
+  return {startLine:s0+1,endLine:s1>s0?s1:s0+1};
  });
 }
 function MergeEditor({model,actions,busy}){
@@ -89,7 +89,7 @@ function MergeEditor({model,actions,busy}){
     if(!r)return null;const sl=Math.max(1,Math.min(r.startLine,lc)),el=Math.max(sl,Math.min(r.endLine,lc));
     const id=hunks[h]?.id;
     const cls=picks[id]!==undefined?'merge-line-taken':(active===id?'merge-line-active':'merge-line-conflict');
-    return {range:new monaco.Range(sl,1,el+1,1),options:{isWholeLine:true,className:cls}};
+    return {range:new monaco.Range(sl,1,el,1),options:{isWholeLine:true,className:cls}};
    }).filter(Boolean);
    return ed.deltaDecorations(prev,ds);
   };
@@ -103,7 +103,7 @@ function MergeEditor({model,actions,busy}){
   const ds=(ranges||[]).map(r=>{
    const sl=Math.max(1,Math.min(r.start+1,lc)),el=Math.max(sl,Math.min(r.end,lc));
    const cls=picks[r.id]!==undefined?'merge-line-taken':(active===r.id?'merge-line-active':'merge-line-conflict');
-   return {range:new monaco.Range(sl,1,el+1,1),options:{isWholeLine:true,className:cls}};
+   return {range:new monaco.Range(sl,1,el,1),options:{isWholeLine:true,className:cls}};
   });
   st.decorResult=st.resultEd.deltaDecorations(st.decorResult,ds);
  },[mounted,ranges,picks,active,manual]);
