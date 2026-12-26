@@ -61,6 +61,7 @@ function MergeEditor({model,actions,busy}){
   resultEd.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyZ,()=>resultEd.trigger('keyboard','undo',null));
   resultEd.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyMod.Shift|monaco.KeyCode.KeyZ,()=>resultEd.trigger('keyboard','redo',null));
   resultEd.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyY,()=>resultEd.trigger('keyboard','redo',null));
+  for(const ed of [incomingEd,currentEd]){const vz=ed.getDomNode().querySelector('.view-zones');if(vz)vz.removeAttribute('aria-hidden');}
   const st={incomingEd,currentEd,resultEd,theirsModel,oursModel,resultModel,applying:false,decorIncoming:[],decorCurrent:[],decorResult:[],zonesIncoming:[],zonesCurrent:[]};
   const subscription=resultModel.onDidChangeContent(()=>{if(!st.applying)setManual(true);});
   stateRef.current=st;setMounted(true);
