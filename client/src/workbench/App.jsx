@@ -5,6 +5,7 @@ import * as Tooltip from '@radix-ui/react-tooltip';
 import {PanelLeft,Columns2,Code2,Eye,MoreHorizontal,Download,RotateCw,Save,Check,WrapText,Link2,Users,FileText,ListTree,Search,ArrowUpRight,X,AlertCircle,LoaderCircle} from 'lucide-react';
 import {createStore,initialState,statusPresentation,OUTLINE_DRAWER_AT,outlineOpenForWidth,layoutForWidth} from './state.js';
 import {mountSession} from './session.js';
+import {buildHunks,chooseMerge,changeHunks,chooseIncoming,diffLines} from '../merge-core.js';
 import * as monaco from 'monaco-editor/esm/vs/editor/editor.main.js';
 
 const IconButton=forwardRef(function IconButton({label,children,className='',...props},ref){return <button ref={ref} type="button" className={'icon-button '+className} aria-label={label} {...props}>{children}</button>;});
@@ -20,58 +21,142 @@ function Outline({s,onPick,compact=false}){return <><div className="outline-head
 function MobileOutline({open,onOpenChange,s,onPick,returnFocus}){return <Dialog.Root open={open} onOpenChange={onOpenChange}><Dialog.Portal><Dialog.Overlay className="drawer-overlay"/><Dialog.Content className="outline-drawer" aria-describedby={undefined} onCloseAutoFocus={e=>{e.preventDefault();returnFocus?.();}}><div className="drawer-title"><Dialog.Title>文稿大纲</Dialog.Title><Dialog.Close asChild><IconButton label="关闭文稿大纲"><X size={17}/></IconButton></Dialog.Close></div><Outline s={s} compact onPick={id=>{onPick(id);onOpenChange(false);}}/></Dialog.Content></Dialog.Portal></Dialog.Root>;}
 function RecoveryBar({s,actions}){if(!s.recovery?.pending)return null;return <section className="recovery-bar" aria-label="本机草稿恢复"><AlertCircle size={16}/><div className="recovery-copy"><strong>发现未保存的本机草稿</strong><span>{s.recovery.cloudChanged?'云端内容已变化。':''}恢复前请先比对；不会自动覆盖云端。</span></div><div className="recovery-actions"><button className="text-button accent" onClick={actions.restoreDraft}>恢复草稿</button><button className="text-button" onClick={actions.downloadDraft}>下载草稿</button><button className="text-button" onClick={actions.discardDraft}>保留云端</button></div></section>;}
 let conflictSeq=0;
-function ConflictBody({model,actions,busy}){
- const diffHostRef=useRef(null),resultHostRef=useRef(null),stateRef=useRef(null);
+function hunkSideRanges(base,side,hunks){
+ const segs=[];let bp=0,sp=0;
+ for(const run of diffLines(base,side)){
+  const len=run.lines.length;
+  if(run.type==='equal'){bp+=len;sp+=len;continue;}
+  if(run.type==='delete'){segs.push({b0:bp,b1:bp+len,s0:sp,s1:sp});bp+=len;}
+  else{segs.push({b0:bp,b1:bp,s0:sp,s1:sp+len});sp+=len;}
+ }
+ return hunks.map(h=>{
+  const rel=segs.filter(s=>{
+   if(h.baseStart===h.baseEnd)return (s.b0===s.b1&&s.b0===h.baseStart)||(s.b0<h.baseStart&&h.baseStart<s.b1);
+   return s.b0===s.b1?(s.b0>=h.baseStart&&s.b0<=h.baseEnd):(s.b0<h.baseEnd&&s.b1>h.baseStart);
+  });
+  if(!rel.length)return null;
+  const s0=Math.min(...rel.map(s=>s.s0)),s1=Math.max(...rel.map(s=>s.s1));
+  return {startLine:s0+1,endLine:Math.max(s0,s1)+1};
+ });
+}
+function MergeEditor({model,actions,busy}){
+ const incoming=model.base===model.ours&&model.theirs!==model.ours;
+ const hunks=useMemo(()=>incoming?changeHunks(model.base,model.theirs).hunks:buildHunks(model.base,model.ours,model.theirs).hunks,[model,incoming]);
+ const incomingHostRef=useRef(null),currentHostRef=useRef(null),resultHostRef=useRef(null),stateRef=useRef(null);
  const [mounted,setMounted]=useState(false);
- const [changes,setChanges]=useState(null);
- const [sideBySide,setSideBySide]=useState(true);
+ const [picks,setPicks]=useState({});
+ const [active,setActive]=useState(null);
  const [manual,setManual]=useState(false);
+ const [ranges,setRanges]=useState([]);
  useEffect(()=>{
   const id=++conflictSeq;
-  const uri=name=>monaco.Uri.parse('inmemory://wopi-conflict/'+id+'/'+name);
-  const oursModel=monaco.editor.createModel(model.ours,'markdown',uri('local.md'));
-  const theirsModel=monaco.editor.createModel(model.theirs,'markdown',uri('cloud.md'));
-  const resultModel=monaco.editor.createModel(model.ours,'markdown',uri('result.md'));
-  const common={automaticLayout:true,minimap:{enabled:false},wordWrap:'on',scrollBeyondLastLine:false,fontSize:12,lineHeight:20,renderOverviewRuler:false,ignoreTrimWhitespace:false,padding:{top:6,bottom:8}};
-  const diff=monaco.editor.createDiffEditor(diffHostRef.current,{...common,readOnly:true,originalEditable:false,renderSideBySide:true});
-  diff.setModel({original:oursModel,modified:theirsModel});
-  const result=monaco.editor.create(resultHostRef.current,{...common,model:resultModel,ariaLabel:'合并结果',fontSize:13,lineHeight:21});
-  result.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyZ,()=>result.trigger('keyboard','undo',null));
-  result.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyMod.Shift|monaco.KeyCode.KeyZ,()=>result.trigger('keyboard','redo',null));
-  result.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyY,()=>result.trigger('keyboard','redo',null));
-  const st={diff,result,oursModel,theirsModel,resultModel,applying:false};
-  const subDiff=diff.onDidUpdateDiff(()=>{if(stateRef.current===st)setChanges((diff.getLineChanges()||[]).length);});
-  const subResult=resultModel.onDidChangeContent(()=>{if(!st.applying)setManual(true);});
+  const uri=name=>monaco.Uri.parse('inmemory://wopi-merge/'+id+'/'+name);
+  const theirsModel=monaco.editor.createModel(model.theirs,'markdown',uri('incoming.md'));
+  const oursModel=monaco.editor.createModel(model.ours,'markdown',uri('current.md'));
+  const resultModel=monaco.editor.createModel('','markdown',uri('result.md'));
+  const common={automaticLayout:true,minimap:{enabled:false},wordWrap:'on',scrollBeyondLastLine:false,fontSize:12,lineHeight:20,renderOverviewRuler:false,ignoreTrimWhitespace:false,padding:{top:4,bottom:8},scrollbar:{verticalScrollbarSize:8,horizontalScrollbarSize:8}};
+  const incomingEd=monaco.editor.create(incomingHostRef.current,{...common,model:theirsModel,readOnly:true});
+  const currentEd=monaco.editor.create(currentHostRef.current,{...common,model:oursModel,readOnly:true});
+  const resultEd=monaco.editor.create(resultHostRef.current,{...common,model:resultModel,fontSize:13,lineHeight:21,ariaLabel:'合并结果'});
+  resultEd.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyZ,()=>resultEd.trigger('keyboard','undo',null));
+  resultEd.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyMod.Shift|monaco.KeyCode.KeyZ,()=>resultEd.trigger('keyboard','redo',null));
+  resultEd.addCommand(monaco.KeyMod.CtrlCmd|monaco.KeyCode.KeyY,()=>resultEd.trigger('keyboard','redo',null));
+  const st={incomingEd,currentEd,resultEd,theirsModel,oursModel,resultModel,applying:false,decorIncoming:[],decorCurrent:[],decorResult:[],zonesIncoming:[],zonesCurrent:[]};
+  const subscription=resultModel.onDidChangeContent(()=>{if(!st.applying)setManual(true);});
   stateRef.current=st;setMounted(true);
-  return ()=>{subDiff.dispose();subResult.dispose();diff.dispose();result.dispose();oursModel.dispose();theirsModel.dispose();resultModel.dispose();stateRef.current=null;setMounted(false);};
+  return ()=>{subscription.dispose();incomingEd.dispose();currentEd.dispose();resultEd.dispose();theirsModel.dispose();oursModel.dispose();resultModel.dispose();stateRef.current=null;setMounted(false);};
  },[model]);
- useEffect(()=>{stateRef.current?.diff?.updateOptions({renderSideBySide:sideBySide});},[sideBySide]);
- const setText=text=>{const st=stateRef.current;if(!st)return;st.applying=true;st.result.pushUndoStop();st.result.executeEdits('conflict-fill',[{range:st.resultModel.getFullModelRange(),text,forceMoveMarkers:true}]);st.result.pushUndoStop();st.applying=false;setManual(false);};
- const undo=()=>stateRef.current?.result.trigger('toolbar','undo',null);
- const redo=()=>stateRef.current?.result.trigger('toolbar','redo',null);
+ useEffect(()=>{
+  if(!mounted)return;const st=stateRef.current;if(!st)return;
+  if(manual)return;
+  const res=incoming?chooseIncoming(model.base,model.theirs,picks):chooseMerge(model.base,model.ours,model.theirs,picks);
+  setRanges(res.ranges);
+  const text=res.text.join('\n');
+  if(st.resultModel.getValue()!==text){
+   st.applying=true;st.resultEd.pushUndoStop();
+   st.resultEd.executeEdits('merge-apply',[{range:st.resultModel.getFullModelRange(),text,forceMoveMarkers:true}]);
+   st.resultEd.pushUndoStop();st.applying=false;
+  }
+ },[picks,manual,mounted,model,incoming]);
+ useEffect(()=>{
+  if(!mounted)return;const st=stateRef.current;if(!st)return;
+  const inRanges=hunkSideRanges(model.base,model.theirs,hunks);
+  const ourRanges=hunkSideRanges(model.base,model.ours,hunks);
+  const decorate=(ed,modelObj,ranges,prev)=>{
+   if(!ranges.length)return ed.deltaDecorations(prev,[]);
+   const lc=modelObj.getLineCount();
+   const ds=ranges.map((r,h)=>{
+    if(!r)return null;const sl=Math.max(1,Math.min(r.startLine,lc)),el=Math.max(sl,Math.min(r.endLine,lc));
+    const id=hunks[h]?.id;
+    const cls=picks[id]!==undefined?'merge-line-taken':(active===id?'merge-line-active':'merge-line-conflict');
+    return {range:new monaco.Range(sl,1,el+1,1),options:{isWholeLine:true,className:cls}};
+   }).filter(Boolean);
+   return ed.deltaDecorations(prev,ds);
+  };
+  st.decorIncoming=decorate(st.incomingEd,st.theirsModel,inRanges,st.decorIncoming);
+  st.decorCurrent=decorate(st.currentEd,st.oursModel,ourRanges,st.decorCurrent);
+ },[mounted,hunks,picks,active,model]);
+ useEffect(()=>{
+  if(!mounted)return;const st=stateRef.current;if(!st)return;
+  if(manual){st.decorResult=st.resultEd.deltaDecorations(st.decorResult,[]);return;}
+  const lc=st.resultModel.getLineCount();
+  const ds=(ranges||[]).map(r=>{
+   const sl=Math.max(1,Math.min(r.start+1,lc)),el=Math.max(sl,Math.min(r.end,lc));
+   const cls=picks[r.id]!==undefined?'merge-line-taken':(active===r.id?'merge-line-active':'merge-line-conflict');
+   return {range:new monaco.Range(sl,1,el+1,1),options:{isWholeLine:true,className:cls}};
+  });
+  st.decorResult=st.resultEd.deltaDecorations(st.decorResult,ds);
+ },[mounted,ranges,picks,active,manual]);
+ useEffect(()=>{
+  if(!mounted)return;const st=stateRef.current;if(!st)return;
+  const inRanges=hunkSideRanges(model.base,model.theirs,hunks);
+  const ourRanges=hunkSideRanges(model.base,model.ours,hunks);
+  const addZones=(ed,zoneIds,ranges,side)=>{
+   ed.changeViewZones(acc=>{
+    for(const zid of zoneIds)acc.removeZone(zid);zoneIds.length=0;
+    ranges.forEach((r,h)=>{
+     if(!r)return;const hunk=hunks[h];if(!hunk)return;
+     const dom=document.createElement('div');dom.className='merge-zone';
+     const opts=side==='incoming'?[['theirs','接受 传入'],['both','接受 组合']]:[['ours','接受 当前'],['both','接受 组合']];
+     for(const [val,label] of opts){
+      const b=document.createElement('button');b.type='button';b.className='text-button';b.textContent=label;b.disabled=manual;
+      if(picks[hunk.id]===val)b.setAttribute('aria-pressed','true');
+      b.title=manual?'结果已手动编辑，先重置结果':label;
+      b.addEventListener('click',e=>{e.preventDefault();e.stopPropagation();if(manual)return;setPicks(old=>({...old,[hunk.id]:val}));setActive(hunk.id);});
+      dom.appendChild(b);
+     }
+     const zid=acc.addZone({afterLineNumber:Math.max(0,r.startLine-1),heightInPx:30,domNode:dom});
+     zoneIds.push(zid);
+    });
+   });
+  };
+  addZones(st.incomingEd,st.zonesIncoming,inRanges,'incoming');
+  addZones(st.currentEd,st.zonesCurrent,ourRanges,'current');
+ },[mounted,hunks,picks,manual,model]);
+ useEffect(()=>{
+  if(!mounted)return;const st=stateRef.current;if(!st)return;
+  if(active===null)return;const r=(ranges||[]).find(x=>x.id===active);
+  if(r)st.resultEd.revealLineInCenter(Math.max(1,r.start+1));
+ },[active,ranges,mounted]);
+ const remaining=hunks.filter(h=>picks[h.id]===undefined).length;
  const finish=()=>{const st=stateRef.current;if(st)actions.resolveConflict(st.resultModel.getValue());};
- const cloudOnly=model.base===model.ours&&model.theirs!==model.ours;
+ const canFinish=!busy&&remaining===0;
  return <>
   <header className="merge-head">
-   <Dialog.Title>合并本地与云端内容</Dialog.Title>
-   <span className="merge-progress">{changes===null?'正在比较差异…':changes+' 处差异'}</span>
+   <Dialog.Title>正在合并：本地与云端</Dialog.Title>
+   <span className="merge-progress">{hunks.length?hunks.length+' 处冲突':'无冲突'}</span>
    <span className="merge-spacer"/>
+   {manual&&<button type="button" className="text-button" onClick={()=>setManual(false)}>按选择重置结果</button>}
    <Dialog.Close asChild><button className="text-button">取消</button></Dialog.Close>
-   <button type="button" className="text-button accent" onClick={finish} disabled={busy}>{busy?'正在保存…':'合并并保存'}</button>
   </header>
-  <Dialog.Description className="merge-desc">{cloudOnly?'本地相对基线没有改动，云端被外部改写。对照下方差异确认后可直接保存（保留本地），或改用云端内容；也可以直接编辑合并结果。':'本地与云端的差异列在下方：可对照后保留本地、改用云端或直接编辑合并结果，最后合并并保存。'}</Dialog.Description>
-  <div className="merge-body">
-   <section className="merge-diff">
-    <header><span>差异：当前（本地） → 传入（云端）</span><button type="button" className="text-button" onClick={()=>setSideBySide(v=>!v)}>{sideBySide?'行内对比':'并排对比'}</button></header>
-    <div ref={diffHostRef} className="merge-diff-host" role="group" aria-label="本地与云端差异"/>
-   </section>
-   <div className="merge-actions">
-    <button type="button" className="text-button" onClick={()=>setText(model.ours)} disabled={busy}>保留本地内容</button>
-    <button type="button" className="text-button" onClick={()=>setText(model.theirs)} disabled={busy}>采用云端内容</button>
-    <span className="subtle-count">{manual?'合并结果已手动编辑':'合并结果可编辑'}</span>
+  <Dialog.Description className="merge-desc">{incoming?'本地相对基线没有改动，云端被外部改写。左侧是传入（云端），右侧是当前（本地）。在每个冲突块选择接受传入、当前或组合，结果会自动更新；处理完所有冲突后点「完成合并」。':'左侧是传入（云端），右侧是当前（本地）。在每个冲突块选择接受传入、当前或组合，结果会自动更新；结果也可直接编辑，Ctrl+Z 撤销。处理完所有冲突后点「完成合并」。'}</Dialog.Description>
+  <div className="merge-body merge-body-vscode">
+   <div className="merge-panes">
+    <section className="merge-pane"><header><span>传入 <small>云端</small></span><span className="subtle-count">{model.theirs.split('\n').length} 行</span></header><div ref={incomingHostRef} className="merge-pane-host"/></section>
+    <section className="merge-pane"><header><span>当前 <small>本地</small></span><span className="subtle-count">{model.ours.split('\n').length} 行</span></header><div ref={currentHostRef} className="merge-pane-host"/></section>
    </div>
    <section className="merge-result">
-    <header><span>合并结果（可编辑）</span><span className="merge-result-tools"><button type="button" className="text-button" onClick={undo} title="撤销 Ctrl+Z">撤销</button><button type="button" className="text-button" onClick={redo} title="重做 Ctrl+Shift+Z / Ctrl+Y">重做</button><span className="subtle-count">{manual?'手动编辑中 · Ctrl+Z 撤销':'可直接编辑 · Ctrl+Z 撤销'}</span></span></header>
+    <header><span>结果</span><span className="merge-result-meta"><span className="subtle-count">{manual?'已手动编辑 · ':''}剩余 {remaining} 个冲突</span><button type="button" className="text-button accent" onClick={finish} disabled={!canFinish}>{busy?'正在保存…':'完成合并'}</button></span></header>
     <div ref={resultHostRef} className="merge-result-host"/>
    </section>
   </div>
@@ -83,7 +168,7 @@ function ConflictDialog({s,actions,returnFocus}){
  return <Dialog.Root open={!!c} onOpenChange={open=>{if(!open)actions.closeConflict();}}>
   <Dialog.Portal><Dialog.Overlay className="dialog-overlay"/>
    <Dialog.Content className="merge-dialog" onCloseAutoFocus={e=>{e.preventDefault();returnFocus?.();}}>
-    {model?<ConflictBody model={model} actions={actions} busy={s.conflictBusy}/>:null}
+    {model?<MergeEditor model={model} actions={actions} busy={s.conflictBusy}/>:null}
    </Dialog.Content></Dialog.Portal></Dialog.Root>;
 }
 function StatusBar({s}){return <footer className="statusbar"><div className="cursor-meta"><span>Ln {s.cursor.line}, Col {s.cursor.column}</span>{s.cursor.selected>0&&<span>选中 {s.cursor.selected}</span>}</div><span className="status-notice" role="status" aria-live="polite" title={s.notice}>{s.demo?'交互预览 · 不连接或写入文件':s.notice}</span><div className="document-meta">{s.duration!==null&&<span className="preview-time" title="最近一次预览渲染耗时">{Math.round(s.duration)} ms</span>}<span>UTF-8</span><span>{s.eol}</span><span>Markdown</span></div></footer>;}
