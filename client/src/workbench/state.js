@@ -29,6 +29,10 @@ export function statusPresentation(s){
 export const OUTLINE_DRAWER_AT=760,SPLIT_MIN_WIDTH=520;
 export function outlineOpenForWidth(width){return width>=OUTLINE_DRAWER_AT;}
 export function layoutForWidth(width){return width>=SPLIT_MIN_WIDTH?'split':'editor';}
+export const VIEW_MODES=['editor','split','preview'];
+export const VIEW_MODE_STORAGE_KEY='wopimd-view-mode-v1';
+export function readViewMode(storage){try{storage=storage??globalThis.localStorage;const v=storage.getItem(VIEW_MODE_STORAGE_KEY);return VIEW_MODES.includes(v)?v:null;}catch{return null;}}
+export function writeViewMode(mode,storage){if(!VIEW_MODES.includes(mode))return false;try{storage=storage??globalThis.localStorage;storage.setItem(VIEW_MODE_STORAGE_KEY,mode);return true;}catch{return false;}}
 
 export function activeHeading(headings,line){return headings.filter(h=>h.line<=line).at(-1)?.id||null;}
 // Wheel/preview scrolling fires no cursor events: anchor the outline on the viewport's top edge,
