@@ -6,7 +6,7 @@ const listen=s=>new Promise(resolve=>s.listen(0,'127.0.0.1',()=>resolve(s.addres
 const request=(url,opt={})=>new Promise((resolve,reject)=>{const body=opt.body==null?null:Buffer.from(String(opt.body));const headers={...opt.headers};if(body)headers['Content-Length']=body.length;const req=http.request(url,{method:opt.method||'GET',headers},res=>{const chunks=[];res.on('data',b=>chunks.push(b));res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,body:Buffer.concat(chunks).toString(),json(){return JSON.parse(this.body);}}));});req.setTimeout(8000,()=>req.destroy(Error('test request timeout')));req.on('error',reject);if(body)req.write(body);req.end();});
 async function until(check,emitter,event,timeout=8000){if(check())return;await new Promise((resolve,reject)=>{const stop=()=>{clearTimeout(timer);clearInterval(poll);emitter.off(event,done);};const done=()=>{if(check()){stop();resolve();}};const timer=setTimeout(()=>{stop();reject(Error('condition timed out: '+event));},timeout),poll=setInterval(done,100);emitter.on(event,done);});}
 async function harness(t,options={}){
- const events=new EventEmitter(),files=new Map([['1','# Shared\r\n原文'],['2','# Other\n']]),records={locks:0,refresh:0,puts:[],pending:[],hold:false,failRefresh:false};let locked='';Object.defineProperty(records,'locked',{get:()=>locked,set:value=>{locked=value;}});
+ const events=new EventEmitter(),files=new Map([['1','# Shared\r\n原文'],['2','# Other\n']]),records={locks:0,refresh:0,puts:[],pending:[],hold:false,failRefresh:false,failPut:false};let locked='';Object.defineProperty(records,'locked',{get:()=>locked,set:value=>{locked=value;}});
  const host=http.createServer((req,res)=>{const u=new URL(req.url,'http://test'),grant=u.searchParams.get('access_token'),id=u.pathname.split('/')[2];if(!['writer-a','writer-b','reader','reader-old'].includes(grant)){res.writeHead(401).end();return;}
   if(records.deny)return res.writeHead(403).end();if(records.transient)return res.writeHead(503).end();
   if(req.method==='GET'&&u.pathname.endsWith('/contents'))return res.end(files.get(id)||'');
@@ -14,7 +14,7 @@ async function harness(t,options={}){
   const op=req.headers['x-wopi-override'];if(op==='LOCK'){records.locks++;if(locked&&locked!==req.headers['x-wopi-lock'])return res.writeHead(409).end();locked=req.headers['x-wopi-lock'];return res.end();}
   if(op==='REFRESH_LOCK'){records.refresh++;return res.writeHead(records.failRefresh||!locked||locked!==req.headers['x-wopi-lock']?409:200).end();}
   if(op==='UNLOCK'){locked='';return res.end();}
-  if(op==='PUT'){const chunks=[];req.on('data',b=>chunks.push(b));req.on('end',()=>{const b=Buffer.concat(chunks);assert.equal(Number(req.headers['content-length']),b.length);const item={id,text:b.toString(),grant,lock:req.headers['x-wopi-lock']};records.puts.push(item);const finish=()=>{files.set(id,item.text);res.end();events.emit('saved');};if(records.hold)records.pending.push(finish);else finish();events.emit('put');});return;}
+  if(op==='PUT'){const chunks=[];req.on('data',b=>chunks.push(b));req.on('end',()=>{const b=Buffer.concat(chunks);assert.equal(Number(req.headers['content-length']),b.length);const item={id,text:b.toString(),grant,lock:req.headers['x-wopi-lock']};records.puts.push(item);const finish=()=>{files.set(id,item.text);res.end();events.emit('saved');};if(records.failPut)return res.writeHead(500).end();if(records.hold)records.pending.push(finish);else finish();events.emit('put');});return;}
   res.writeHead(501).end();
  });
  const hostPort=await listen(host),reserve=http.createServer(),port=await listen(reserve);await new Promise(r=>reserve.close(r));
@@ -36,6 +36,44 @@ test('disconnect/reconnect merges offline changes and does not duplicate seed te
 test('server restart restores CRDT journal while external file divergence blocks overwrite',{timeout:20000},async t=>{const h=await harness(t),a=await h.session(),x=await h.connect(a);x.doc.getText('markdown').insert(0,'persist');x.provider.ws.send(new Uint8Array([5]));await until(()=>!x.status.dirty&&h.files.get('1').startsWith('persist'),x.events,'status');x.provider.disconnect();await h.stop();h.files.set('1','EXTERNAL CHANGE');await h.start();const next=await h.session();assert.equal(next.data.canWrite,false);assert.match(next.data.collab.status.blocked,/external-file-changed/);assert.equal(h.files.get('1'),'EXTERNAL CHANGE');assert.ok(next.data.content.startsWith('persist'));});
 
 test('historical WOPI version cannot join or overwrite the active live room',{timeout:15000},async t=>{const h=await harness(t);await h.session();const old=await h.session('reader-old','1',409);assert.match(old.data.error,/version differs/);assert.equal(h.records.puts.length,0);assert.equal(h.files.get('1'),'# Shared\r\n原文');});
+
+test('conflict endpoints expose base/ours/theirs and write the merge back through the host lock',{timeout:25000},async t=>{
+ const h=await harness(t),a=await h.session(),x=await h.connect(a);
+ x.doc.getText('markdown').insert(0,'LOCAL');x.provider.ws.send(new Uint8Array([5]));
+ await until(()=>!x.status.dirty&&h.files.get('1').startsWith('LOCAL'),x.events,'status');
+ h.files.set('1','EXTERNAL CHANGE');
+ await h.stop();await h.start();
+ const next=await h.session();
+ const peer=await h.session('writer-b');const y=await h.connect(peer);
+ assert.equal(next.data.canWrite,false);
+ assert.match(next.data.collab.status.blocked,/external-file-changed/);
+ const got=await h.request(h.base+'/api/conflict/'+next.sid);assert.equal(got.status,200);const k=JSON.parse(got.body);
+ assert.equal(k.theirs,'EXTERNAL CHANGE');assert.ok(k.base.includes('\u539f\u6587')&&!k.base.includes('LOCAL'),'base is the pre-edit ancestor, not our own save');assert.ok(k.ours.includes('LOCAL'));assert.notEqual(k.ours,k.base);assert.equal(k.eol,'\r\n');
+ const bad=await h.request(h.base+'/api/conflict/'+next.sid,{method:'POST',body:JSON.stringify({text:null}),headers:{'Content-Type':'application/json'}});
+ assert.equal(bad.status,400);assert.equal(h.files.get('1'),'EXTERNAL CHANGE','a rejected merge must not touch the host file');
+ const before=h.records.puts.length;
+ const put=await h.request(h.base+'/api/conflict/'+next.sid,{method:'POST',body:JSON.stringify({text:'merged a\nmerged b'}),headers:{'Content-Type':'application/json'}});
+ assert.equal(put.status,200);const st=JSON.parse(put.body);assert.equal(st.blocked,null);assert.equal(st.dirty,false);
+ assert.equal(h.files.get('1'),'merged a\r\nmerged b','merge must keep the document line ending');
+ assert.equal(h.records.puts.length,before+1,'exactly one host write per merge');
+ const locks=h.records.locks;assert.ok(locks>=2,'the merge has to re-acquire a host lock');
+ const after=await h.request(h.base+'/api/status/'+next.sid);assert.equal(JSON.parse(after.body).blocked,null);
+ // The merge transaction is broadcast: every other collaborator's Y.Doc converges on it.
+ await until(()=>y.doc.getText('markdown').toString()==='merged a\nmerged b',y.doc,'update');
+ // Independent host GetFile + our Size field must agree byte for byte with the merge result.
+ const hostGet=await h.request('http://127.0.0.1:'+h.hostPort+'/files/1/contents?access_token=writer-a');
+ assert.equal(hostGet.body,'merged a\r\nmerged b');
+ const reread=JSON.parse((await h.request(h.base+'/api/doc/'+next.sid)).body);
+ assert.equal(reread.content,'merged a\r\nmerged b');
+ assert.equal(reread.size,Buffer.byteLength(hostGet.body),'Size must match the independent GetFile bytes');
+});
+
+test('conflict endpoints refuse while the room has no conflict',{timeout:15000},async t=>{
+ const h=await harness(t),a=await h.session(),x=await h.connect(a);
+ const got=await h.request(h.base+'/api/conflict/'+a.sid);assert.equal(got.status,409);assert.match(JSON.parse(got.body).error,/not in conflict/);
+ const put=await h.request(h.base+'/api/conflict/'+a.sid,{method:'POST',body:JSON.stringify({text:'whatever'}),headers:{'Content-Type':'application/json'}});
+ assert.equal(put.status,409);assert.equal(h.files.get('1'),'# Shared\r\n原文','an ordinary room must not be rewritten by the conflict route');
+ });
 
 test('same sid and existing Y.Doc recover after actual crash with journal, offline edits and owned lock intact',{timeout:20000},async t=>{
  const h=await harness(t),a=await h.session(),x=await h.connect(a);
@@ -100,4 +138,23 @@ test('frontend recovery controller automatically reattaches existing provider af
  await until(()=>reconnected>0&&x.provider.synced,x.provider,'sync');
  assert.equal(x.doc,original);assert.ok(protectedText.startsWith('AUTO-OFFLINE-'));assert.deepEqual(order.slice(0,2),['draft','request']);
  x.provider.ws.send(new Uint8Array([5]));await until(()=>h.files.get('1')==='AUTO-OFFLINE-# Shared\r\n原文',h.events,'saved');
+});
+
+test('a rejected host PutFile keeps the room blocked and the pre-merge content intact',{timeout:25000},async t=>{
+ const h=await harness(t),a=await h.session(),x=await h.connect(a);
+ x.doc.getText('markdown').insert(0,'LOCAL');x.provider.ws.send(new Uint8Array([5]));
+ await until(()=>!x.status.dirty&&h.files.get('1').startsWith('LOCAL'),x.events,'status');
+ h.files.set('1','EXTERNAL CHANGE');await h.stop();await h.start();
+ const next=await h.session();assert.match(next.data.collab.status.blocked,/external-file-changed/);
+ h.records.failPut=true;
+ const failed=await h.request(h.base+'/api/conflict/'+next.sid,{method:'POST',body:JSON.stringify({text:'merged a\nmerged b'}),headers:{'Content-Type':'application/json'}});
+ assert.equal(failed.status,502,'a refused host write must surface as a failure');
+ assert.equal(h.files.get('1'),'EXTERNAL CHANGE','the host file must be untouched by the failed merge');
+ const blocked=JSON.parse((await h.request(h.base+'/api/status/'+next.sid)).body);
+ assert.ok(blocked.blocked,'the room must stay blocked after a failed save');assert.match(blocked.blocked,/permission-or-session|lock-conflict/);
+ assert.match(blocked.error,/PutFile HTTP 500/);
+ h.records.failPut=false;
+ const retry=await h.request(h.base+'/api/conflict/'+next.sid,{method:'POST',body:JSON.stringify({text:'merged a\nmerged b'}),headers:{'Content-Type':'application/json'}});
+ assert.equal(retry.status,200);assert.equal(JSON.parse(retry.body).blocked,null);
+ assert.equal(h.files.get('1'),'merged a\r\nmerged b','a retry after the host recovers must save the same merge result');
 });
